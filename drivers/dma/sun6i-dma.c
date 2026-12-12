@@ -38,6 +38,9 @@
 
 #define DMA_IRQ_STAT(x)		((x) * 0x04 + 0x10)
 
+#define DMA_IRQ_EN_V102(x)	((x) * 0x40 + 0x134)
+#define DMA_IRQ_STAT_V102(x)	((x) * 0x40 + 0x138)
+
 #define DMA_STAT		0x30
 
 /* Offset between DMA_IRQ_EN and DMA_IRQ_STAT limits number of channels */
@@ -144,6 +147,8 @@ struct sun6i_dma_config {
 	u32 dst_addr_widths;
 	bool has_high_addr;
 	bool has_mbus_clk;
+	bool has_mbus_en_clk;
+	bool has_per_chan_irq;
 };
 
 /*
@@ -198,6 +203,7 @@ struct sun6i_dma_dev {
 	void __iomem		*base;
 	struct clk		*clk;
 	struct clk		*clk_mbus;
+	struct clk		*clk_mbus_en;
 	int			irq;
 	spinlock_t		lock;
 	struct reset_control	*rstc;
@@ -464,16 +470,21 @@ static int sun6i_dma_start_desc(struct sun6i_vchan *vchan)
 
 	sun6i_dma_dump_lli(vchan, pchan->desc->v_lli, pchan->desc->p_lli);
 
-	irq_reg = pchan->idx / DMA_IRQ_CHAN_NR;
-	irq_offset = pchan->idx % DMA_IRQ_CHAN_NR;
-
 	vchan->irq_type = vchan->cyclic ? DMA_IRQ_PKG : DMA_IRQ_QUEUE;
 
-	irq_val = readl(sdev->base + DMA_IRQ_EN(irq_reg));
-	irq_val &= ~((DMA_IRQ_HALF | DMA_IRQ_PKG | DMA_IRQ_QUEUE) <<
-			(irq_offset * DMA_IRQ_CHAN_WIDTH));
-	irq_val |= vchan->irq_type << (irq_offset * DMA_IRQ_CHAN_WIDTH);
-	writel(irq_val, sdev->base + DMA_IRQ_EN(irq_reg));
+	if (sdev->cfg->has_per_chan_irq) {
+		writel(vchan->irq_type,
+		       sdev->base + DMA_IRQ_EN_V102(pchan->idx));
+	} else {
+		irq_reg = pchan->idx / DMA_IRQ_CHAN_NR;
+		irq_offset = pchan->idx % DMA_IRQ_CHAN_NR;
+
+		irq_val = readl(sdev->base + DMA_IRQ_EN(irq_reg));
+		irq_val &= ~((DMA_IRQ_HALF | DMA_IRQ_PKG | DMA_IRQ_QUEUE) <<
+				(irq_offset * DMA_IRQ_CHAN_WIDTH));
+		irq_val |= vchan->irq_type << (irq_offset * DMA_IRQ_CHAN_WIDTH);
+		writel(irq_val, sdev->base + DMA_IRQ_EN(irq_reg));
+	}
 
 	writel(pchan->desc->p_lli, pchan->base + DMA_CHAN_LLI_ADDR);
 	writel(DMA_CHAN_ENABLE_START, pchan->base + DMA_CHAN_ENABLE);
@@ -556,6 +567,36 @@ static irqreturn_t sun6i_dma_interrupt(int irq, void *dev_id)
 	struct sun6i_pchan *pchan;
 	int i, j, ret = IRQ_NONE;
 	u32 status;
+
+	if (sdev->cfg->has_per_chan_irq) {
+		for (i = 0; i < sdev->num_pchans; i++) {
+			status = readl(sdev->base + DMA_IRQ_STAT_V102(i));
+			if (!status)
+				continue;
+
+			writel(status, sdev->base + DMA_IRQ_STAT_V102(i));
+
+			pchan = sdev->pchans + i;
+			vchan = pchan->vchan;
+			if (vchan && (status & vchan->irq_type)) {
+				spin_lock(&vchan->vc.lock);
+				if (pchan->desc) {
+					if (vchan->cyclic) {
+						vchan_cyclic_callback(&pchan->desc->vd);
+					} else {
+						vchan_cookie_complete(&pchan->desc->vd);
+						pchan->done = pchan->desc;
+					}
+				}
+				spin_unlock(&vchan->vc.lock);
+			}
+
+			ret = IRQ_HANDLED;
+		}
+		if (ret == IRQ_HANDLED && !atomic_read(&sdev->tasklet_shutdown))
+			tasklet_schedule(&sdev->task);
+		return ret;
+	}
 
 	for (i = 0; i < sdev->num_pchans / DMA_IRQ_CHAN_NR; i++) {
 		status = readl(sdev->base + DMA_IRQ_STAT(i));
@@ -1075,8 +1116,15 @@ static struct dma_chan *sun6i_dma_of_xlate(struct of_phandle_args *dma_spec,
 static inline void sun6i_kill_tasklet(struct sun6i_dma_dev *sdev)
 {
 	/* Disable all interrupts from DMA */
-	writel(0, sdev->base + DMA_IRQ_EN(0));
-	writel(0, sdev->base + DMA_IRQ_EN(1));
+	if (sdev->cfg->has_per_chan_irq) {
+		int i;
+
+		for (i = 0; i < sdev->num_pchans; i++)
+			writel(0, sdev->base + DMA_IRQ_EN_V102(i));
+	} else {
+		writel(0, sdev->base + DMA_IRQ_EN(0));
+		writel(0, sdev->base + DMA_IRQ_EN(1));
+	}
 
 	/* Prevent spurious interrupts from scheduling the tasklet */
 	atomic_inc(&sdev->tasklet_shutdown);
@@ -1290,11 +1338,30 @@ static struct sun6i_dma_config sun8i_v3s_dma_cfg = {
 			     BIT(DMA_SLAVE_BUSWIDTH_4_BYTES),
 };
 
+static struct sun6i_dma_config sun8i_t153_dma_cfg = {
+	.clock_autogate_enable = sun6i_enable_clock_autogate_h3,
+	.set_burst_length = sun6i_set_burst_length_h3,
+	.set_drq          = sun6i_set_drq_h6,
+	.set_mode         = sun6i_set_mode_h6,
+	.src_burst_lengths = BIT(1) | BIT(4) | BIT(8) | BIT(16),
+	.dst_burst_lengths = BIT(1) | BIT(4) | BIT(8) | BIT(16),
+	.src_addr_widths   = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
+			     BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
+			     BIT(DMA_SLAVE_BUSWIDTH_4_BYTES),
+	.dst_addr_widths   = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
+			     BIT(DMA_SLAVE_BUSWIDTH_2_BYTES) |
+			     BIT(DMA_SLAVE_BUSWIDTH_4_BYTES),
+	.has_mbus_clk = true,
+	.has_mbus_en_clk = true,
+	.has_per_chan_irq = true,
+};
+
 static const struct of_device_id sun6i_dma_match[] = {
 	{ .compatible = "allwinner,sun6i-a31-dma", .data = &sun6i_a31_dma_cfg },
 	{ .compatible = "allwinner,sun8i-a23-dma", .data = &sun8i_a23_dma_cfg },
 	{ .compatible = "allwinner,sun8i-a83t-dma", .data = &sun8i_a83t_dma_cfg },
 	{ .compatible = "allwinner,sun8i-h3-dma", .data = &sun8i_h3_dma_cfg },
+	{ .compatible = "allwinner,sun8i-t153-dma", .data = &sun8i_t153_dma_cfg },
 	{ .compatible = "allwinner,sun8i-v3s-dma", .data = &sun8i_v3s_dma_cfg },
 	{ .compatible = "allwinner,sun20i-d1-dma", .data = &sun50i_a100_dma_cfg },
 	{ .compatible = "allwinner,sun50i-a64-dma", .data = &sun50i_a64_dma_cfg },
@@ -1337,6 +1404,14 @@ static int sun6i_dma_probe(struct platform_device *pdev)
 		if (IS_ERR(sdc->clk_mbus)) {
 			dev_err(&pdev->dev, "No mbus clock specified\n");
 			return PTR_ERR(sdc->clk_mbus);
+		}
+	}
+
+	if (sdc->cfg->has_mbus_en_clk) {
+		sdc->clk_mbus_en = devm_clk_get(&pdev->dev, "mbus-en");
+		if (IS_ERR(sdc->clk_mbus_en)) {
+			dev_err(&pdev->dev, "Couldn't get mbus-en clock\n");
+			return PTR_ERR(sdc->clk_mbus_en);
 		}
 	}
 
@@ -1454,11 +1529,19 @@ static int sun6i_dma_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (sdc->clk_mbus_en) {
+		ret = clk_prepare_enable(sdc->clk_mbus_en);
+		if (ret) {
+			dev_err(&pdev->dev, "Couldn't enable mbus-en clock\n");
+			goto err_mbus_clk_disable;
+		}
+	}
+
 	ret = devm_request_irq(&pdev->dev, sdc->irq, sun6i_dma_interrupt, 0,
 			       dev_name(&pdev->dev), sdc);
 	if (ret) {
 		dev_err(&pdev->dev, "Cannot request IRQ\n");
-		goto err_mbus_clk_disable;
+		goto err_mbus_en_clk_disable;
 	}
 
 	ret = dma_async_device_register(&sdc->slave);
@@ -1483,6 +1566,8 @@ err_dma_unregister:
 	dma_async_device_unregister(&sdc->slave);
 err_irq_disable:
 	sun6i_kill_tasklet(sdc);
+err_mbus_en_clk_disable:
+	clk_disable_unprepare(sdc->clk_mbus_en);
 err_mbus_clk_disable:
 	clk_disable_unprepare(sdc->clk_mbus);
 err_clk_disable:
@@ -1503,6 +1588,7 @@ static void sun6i_dma_remove(struct platform_device *pdev)
 
 	sun6i_kill_tasklet(sdc);
 
+	clk_disable_unprepare(sdc->clk_mbus_en);
 	clk_disable_unprepare(sdc->clk_mbus);
 	clk_disable_unprepare(sdc->clk);
 	reset_control_assert(sdc->rstc);
