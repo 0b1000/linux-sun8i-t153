@@ -71,6 +71,26 @@ config PINCTRL_SUN8I_V3S
 	default MACH_SUN8I
 	select PINCTRL_SUNXI
 
+config PINCTRL_SUN8I_T153
+	bool "Support for the Allwinner T153 PIO"
+	default MACH_SUN8I
+	select PINCTRL_SUNXI
+	help
+	  Support for the Allwinner T153 (sun8i-t153) main pin controller (PIO),
+	  managing GPIO banks PA through PK, pin multiplexing, pull resistors,
+	  drive strength, and external GPIO interrupts.
+	  Say Y if you are building a kernel for Allwinner T153 platforms.
+
+config PINCTRL_SUN8I_T153_R
+	bool "Support for the Allwinner T153 R-PIO"
+	default MACH_SUN8I
+	select PINCTRL_SUNXI
+	help
+	  Support for the Allwinner T153 (sun8i-t153) PRCM pin controller
+	  (R-PIO), managing the always-on PL GPIO bank, pin multiplexing,
+	  pull resistors, drive strength, and external interrupts.
+	  Say Y if you are building a kernel for Allwinner T153 platforms.
+
 config PINCTRL_SUN9I_A80
 	bool "Support for the Allwinner A80 PIO"
 	default MACH_SUN9I
