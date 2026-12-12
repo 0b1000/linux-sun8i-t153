@@ -1662,6 +1662,10 @@ static const struct of_device_id sun4i_i2s_match[] = {
 		.data = &sun8i_h3_i2s_quirks,
 	},
 	{
+		.compatible = "allwinner,sun8i-t153-i2s",
+		.data = &sun50i_r329_i2s_quirks,
+	},
+	{
 		.compatible = "allwinner,sun50i-a64-codec-i2s",
 		.data = &sun50i_a64_codec_i2s_quirks,
 	},
