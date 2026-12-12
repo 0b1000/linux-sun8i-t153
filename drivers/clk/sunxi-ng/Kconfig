@@ -133,4 +133,24 @@ config SUN8I_R_CCU
 	default ARCH_SUNXI
 	depends on MACH_SUN8I || ARM64 || COMPILE_TEST
 
+config SUN8I_T153_CCU
+	tristate "Support for the Allwinner T153 CCU"
+	default ARCH_SUNXI
+	depends on MACH_SUN8I || COMPILE_TEST
+	help
+	  Support for the Allwinner T153 (sun8i-t153) main Clock Control Unit
+	  (CCU), providing PLLs, system bus clocks, peripheral module clocks,
+	  and reset lines for the Cortex-A7 cluster and on-chip peripherals.
+	  Say Y if you are building a kernel for Allwinner T153 platforms.
+
+config SUN8I_T153_R_CCU
+	tristate "Support for the Allwinner T153 PRCM CCU"
+	default ARCH_SUNXI
+	depends on MACH_SUN8I || COMPILE_TEST
+	help
+	  Support for the Allwinner T153 (sun8i-t153) PRCM Clock Control Unit
+	  (R-CCU), providing always-on AHB/APB bus clocks, RTC/TWD/CPUIDLE
+	  bus clocks, and reset controls in the power-management domain.
+	  Say Y if you are building a kernel for Allwinner T153 platforms.
+
 endif
