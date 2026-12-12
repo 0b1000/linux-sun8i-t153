@@ -24,10 +24,12 @@
 #include "stmmac_platform.h"
 
 #define SYSCON_REG		0x34
+#define T153_GMAC_CFG_REG	0x00
 
 /* RMII specific bits */
 #define SYSCON_RMII_EN		BIT(13) /* 1: enable RMII (overrides EPIT) */
 /* Generic system control EMAC_CLK bits */
+#define T153_ETXDC_H_MASK	GENMASK(17, 16)
 #define SYSCON_ETXDC_MASK		GENMASK(12, 10)
 #define SYSCON_ERXDC_MASK		GENMASK(9, 5)
 /* EMAC PHY Interface Type */
@@ -36,6 +38,70 @@
 #define SYSCON_ETCS_MII		0x0
 #define SYSCON_ETCS_EXT_GMII	0x1
 #define SYSCON_ETCS_INT_GMII	0x2
+
+struct sun55i_gmac_variant {
+	bool has_dedicated_cfg_reg;
+};
+
+static int sun8i_t153_gmac_set_cfg(struct platform_device *pdev,
+				   struct plat_stmmacenet_data *plat)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *node = dev->of_node;
+	void __iomem *cfg_base;
+	u32 val, reg = 0;
+
+	cfg_base = devm_platform_ioremap_resource(pdev, 1);
+	if (IS_ERR(cfg_base))
+		return dev_err_probe(dev, PTR_ERR(cfg_base),
+				     "Unable to map GMAC cfg registers\n");
+
+	if (!of_property_read_u32(node, "tx-internal-delay-ps", &val)) {
+		if (val % 100)
+			return dev_err_probe(dev, -EINVAL,
+					     "tx-delay must be a multiple of 100ps\n");
+		val /= 100;
+		if (val > 31)
+			return dev_err_probe(dev, -EINVAL,
+					     "TX clock delay exceeds maximum (%u00ps > 3100ps)\n",
+					     val);
+		reg |= FIELD_PREP(T153_ETXDC_H_MASK, val >> 3);
+		reg |= FIELD_PREP(SYSCON_ETXDC_MASK, val & 0x7);
+	}
+
+	if (!of_property_read_u32(node, "rx-internal-delay-ps", &val)) {
+		if (val % 100)
+			return dev_err_probe(dev, -EINVAL,
+					     "rx-delay must be a multiple of 100ps\n");
+		val /= 100;
+		if (!FIELD_FIT(SYSCON_ERXDC_MASK, val))
+			return dev_err_probe(dev, -EINVAL,
+					     "RX clock delay exceeds maximum (%u00ps > %lu00ps)\n",
+					     val, FIELD_MAX(SYSCON_ERXDC_MASK));
+		reg |= FIELD_PREP(SYSCON_ERXDC_MASK, val);
+	}
+
+	switch (plat->phy_interface) {
+	case PHY_INTERFACE_MODE_MII:
+		break;
+	case PHY_INTERFACE_MODE_RGMII:
+	case PHY_INTERFACE_MODE_RGMII_ID:
+	case PHY_INTERFACE_MODE_RGMII_RXID:
+	case PHY_INTERFACE_MODE_RGMII_TXID:
+		reg |= SYSCON_EPIT | SYSCON_ETCS_INT_GMII;
+		break;
+	case PHY_INTERFACE_MODE_RMII:
+		reg |= SYSCON_RMII_EN;
+		break;
+	default:
+		return dev_err_probe(dev, -EINVAL, "Unsupported interface mode: %s",
+				     phy_modes(plat->phy_interface));
+	}
+
+	writel(reg, cfg_base + T153_GMAC_CFG_REG);
+
+	return 0;
+}
 
 static int sun55i_gmac200_set_syscon(struct device *dev,
 				     struct plat_stmmacenet_data *plat)
@@ -104,11 +170,14 @@ static int sun55i_gmac200_set_syscon(struct device *dev,
 
 static int sun55i_gmac200_probe(struct platform_device *pdev)
 {
+	const struct sun55i_gmac_variant *variant;
 	struct plat_stmmacenet_data *plat_dat;
 	struct stmmac_resources stmmac_res;
 	struct device *dev = &pdev->dev;
 	struct clk *clk;
 	int ret;
+
+	variant = of_device_get_match_data(dev);
 
 	ret = stmmac_get_platform_resources(pdev, &stmmac_res);
 	if (ret)
@@ -122,7 +191,10 @@ static int sun55i_gmac200_probe(struct platform_device *pdev)
 	plat_dat->flags |= STMMAC_FLAG_SPH_DISABLE;
 	plat_dat->host_dma_width = 32;
 
-	ret = sun55i_gmac200_set_syscon(dev, plat_dat);
+	if (variant && variant->has_dedicated_cfg_reg)
+		ret = sun8i_t153_gmac_set_cfg(pdev, plat_dat);
+	else
+		ret = sun55i_gmac200_set_syscon(dev, plat_dat);
 	if (ret)
 		return ret;
 
@@ -131,6 +203,11 @@ static int sun55i_gmac200_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(clk),
 				     "Failed to get or enable MBUS clock\n");
 
+	clk = devm_clk_get_optional_enabled(dev, "phy");
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk),
+				     "Failed to get or enable PHY clock\n");
+
 	ret = devm_regulator_get_enable_optional(dev, "phy");
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get or enable PHY supply\n");
@@ -138,7 +215,15 @@ static int sun55i_gmac200_probe(struct platform_device *pdev)
 	return devm_stmmac_pltfr_probe(pdev, plat_dat, &stmmac_res);
 }
 
+static const struct sun55i_gmac_variant sun8i_t153_gmac_variant = {
+	.has_dedicated_cfg_reg = true,
+};
+
 static const struct of_device_id sun55i_gmac200_match[] = {
+	{
+		.compatible = "allwinner,sun8i-t153-gmac",
+		.data = &sun8i_t153_gmac_variant,
+	},
 	{ .compatible = "allwinner,sun55i-a523-gmac200" },
 	{ }
 };
