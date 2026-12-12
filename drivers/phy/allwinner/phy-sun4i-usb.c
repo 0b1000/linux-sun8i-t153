@@ -87,6 +87,14 @@
 #define SUNXI_HSIC_CONNECT_INT		BIT(16)
 #define SUNXI_HSIC			BIT(1)
 
+/* AWPHY v101 (T153) control & reset registers */
+#define AWPHY_CTRL(n)			(0x10 + 0x20 * (n))
+#define AWPHY_RST_CTRL(n)		(0x28 + 0x20 * (n))
+#define AWPHY_PHY_RST			BIT(0)
+#define AWPHY_USB_DCTRL			0x08
+#define AWPHY_U2_MAP_SEL		BIT(0)
+#define SUNXI_OHCI_BULK_BYPASS		BIT(15)
+
 #define MAX_PHYS			4
 
 /*
@@ -105,15 +113,19 @@ struct sun4i_usb_phy_cfg {
 	bool phy0_dual_route;
 	bool needs_phy2_siddq;
 	bool siddq_in_base;
+	bool is_awphy;
 	bool poll_vbusen;
 	int missing_phys;
 };
 
 struct sun4i_usb_phy_data {
 	void __iomem *base;
+	void __iomem *top_base;
+	void __iomem *otg_base;
 	const struct sun4i_usb_phy_cfg *cfg;
 	enum usb_dr_mode dr_mode;
 	spinlock_t reg_lock; /* guard access to phyctl reg */
+	spinlock_t top_lock; /* guard access to phy_top DCTRL reg */
 	int num_phys;
 	struct sun4i_usb_phy {
 		struct phy *phy;
@@ -144,16 +156,29 @@ struct sun4i_usb_phy_data {
 #define to_sun4i_usb_phy_data(phy) \
 	container_of((phy), struct sun4i_usb_phy_data, phys[(phy)->index])
 
+static inline void __iomem *
+sun4i_usb_phy_otg_base(struct sun4i_usb_phy_data *data)
+{
+	if (data->otg_base)
+		return data->otg_base;
+
+	return data->cfg->is_awphy ? NULL : data->base;
+}
+
 static void sun4i_usb_phy0_update_iscr(struct phy *_phy, u32 clr, u32 set)
 {
 	struct sun4i_usb_phy *phy = phy_get_drvdata(_phy);
 	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
+	void __iomem *otg_base = sun4i_usb_phy_otg_base(data);
 	u32 iscr;
 
-	iscr = readl(data->base + REG_ISCR);
+	if (!otg_base)
+		return;
+
+	iscr = readl(otg_base + REG_ISCR);
 	iscr &= ~clr;
 	iscr |= set;
-	writel(iscr, data->base + REG_ISCR);
+	writel(iscr, otg_base + REG_ISCR);
 }
 
 static void sun4i_usb_phy0_set_id_detect(struct phy *phy, u32 val)
@@ -236,6 +261,9 @@ static void sun4i_usb_phy_passby(struct sun4i_usb_phy *phy, int enable)
 
 	bits = SUNXI_AHB_ICHR8_EN | SUNXI_AHB_INCR4_BURST_EN |
 		SUNXI_AHB_INCRX_ALIGN_EN | SUNXI_ULPI_BYPASS_EN;
+
+	if (phy_data->cfg->is_awphy)
+		bits |= SUNXI_OHCI_BULK_BYPASS;
 
 	/* A83T USB2 is HSIC */
 	if (phy_data->cfg->hsic_index &&
@@ -327,7 +355,23 @@ static int sun4i_usb_phy_init(struct phy *_phy)
 		writel(val, phy->pmu + REG_HCI_PHY_CTL);
 	}
 
-	if (data->cfg->siddq_in_base) {
+	if (data->cfg->is_awphy) {
+		unsigned long flags;
+
+		val = readl(data->base + AWPHY_CTRL(phy->index));
+		val &= ~PHY_CTL_SIDDQ;
+		writel(val, data->base + AWPHY_CTRL(phy->index));
+
+		val = readl(data->base + AWPHY_RST_CTRL(phy->index));
+		val |= AWPHY_PHY_RST;
+		writel(val, data->base + AWPHY_RST_CTRL(phy->index));
+
+		spin_lock_irqsave(&data->top_lock, flags);
+		val = readl(data->top_base + AWPHY_USB_DCTRL);
+		val |= AWPHY_U2_MAP_SEL;
+		writel(val, data->top_base + AWPHY_USB_DCTRL);
+		spin_unlock_irqrestore(&data->top_lock, flags);
+	} else if (data->cfg->siddq_in_base) {
 		if (phy->index == 0) {
 			val = readl(data->base + data->cfg->phyctl_offset);
 			val |= PHY_CTL_VBUSVLDEXT;
@@ -370,8 +414,16 @@ static int sun4i_usb_phy_exit(struct phy *_phy)
 	struct sun4i_usb_phy *phy = phy_get_drvdata(_phy);
 	struct sun4i_usb_phy_data *data = to_sun4i_usb_phy_data(phy);
 
+	if (data->cfg->is_awphy) {
+		void __iomem *ctrl = data->base + AWPHY_CTRL(phy->index);
+		void __iomem *rst = data->base + AWPHY_RST_CTRL(phy->index);
+
+		writel(readl(rst) & ~AWPHY_PHY_RST, rst);
+		writel(readl(ctrl) | PHY_CTL_SIDDQ, ctrl);
+	}
+
 	if (phy->index == 0) {
-		if (data->cfg->siddq_in_base) {
+		if (!data->cfg->is_awphy && data->cfg->siddq_in_base) {
 			void __iomem *phyctl = data->base +
 				data->cfg->phyctl_offset;
 
@@ -566,9 +618,13 @@ static const struct phy_ops sun4i_usb_phy_ops = {
 
 static void sun4i_usb_phy0_reroute(struct sun4i_usb_phy_data *data, int id_det)
 {
+	void __iomem *otg_base = sun4i_usb_phy_otg_base(data);
 	u32 regval;
 
-	regval = readl(data->base + REG_PHY_OTGCTL);
+	if (!otg_base)
+		return;
+
+	regval = readl(otg_base + REG_PHY_OTGCTL);
 	if (id_det == 0) {
 		/* Host mode. Route phy0 to EHCI/OHCI */
 		regval &= ~OTGCTL_ROUTE_MUSB;
@@ -576,7 +632,7 @@ static void sun4i_usb_phy0_reroute(struct sun4i_usb_phy_data *data, int id_det)
 		/* Peripheral mode. Route phy0 to MUSB */
 		regval |= OTGCTL_ROUTE_MUSB;
 	}
-	writel(regval, data->base + REG_PHY_OTGCTL);
+	writel(regval, otg_base + REG_PHY_OTGCTL);
 }
 
 static void sun4i_usb_phy0_id_vbus_det_scan(struct work_struct *work)
@@ -729,6 +785,7 @@ static int sun4i_usb_phy_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spin_lock_init(&data->reg_lock);
+	spin_lock_init(&data->top_lock);
 	INIT_DELAYED_WORK(&data->detect, sun4i_usb_phy0_id_vbus_det_scan);
 	dev_set_drvdata(dev, data);
 	data->cfg = of_device_get_match_data(dev);
@@ -738,6 +795,36 @@ static int sun4i_usb_phy_probe(struct platform_device *pdev)
 	data->base = devm_platform_ioremap_resource_byname(pdev, "phy_ctrl");
 	if (IS_ERR(data->base))
 		return PTR_ERR(data->base);
+
+	if (data->cfg->is_awphy) {
+		static const char * const awphy_clks[] = {
+			"sys_ahb", "sys_cfg", "phy_ref",
+		};
+		struct resource *res;
+
+		data->top_base = devm_platform_ioremap_resource_byname(pdev,
+								       "phy_top");
+		if (IS_ERR(data->top_base))
+			return PTR_ERR(data->top_base);
+
+		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+						   "otg_ctrl");
+		if (res) {
+			data->otg_base = devm_ioremap_resource(dev, res);
+			if (IS_ERR(data->otg_base))
+				return PTR_ERR(data->otg_base);
+		}
+
+		for (i = 0; i < ARRAY_SIZE(awphy_clks); i++) {
+			struct clk *clk;
+
+			clk = devm_clk_get_optional_enabled(dev, awphy_clks[i]);
+			if (IS_ERR(clk))
+				return dev_err_probe(dev, PTR_ERR(clk),
+						     "failed to enable %s clk\n",
+						     awphy_clks[i]);
+		}
+	}
 
 	data->id_det_gpio = devm_gpiod_get_optional(dev, "usb0_id_det",
 						    GPIOD_IN);
@@ -787,7 +874,7 @@ static int sun4i_usb_phy_probe(struct platform_device *pdev)
 			continue;
 
 		snprintf(name, sizeof(name), "usb%d_reset", i);
-		phy->reset = devm_reset_control_get(dev, name);
+		phy->reset = devm_reset_control_get_shared(dev, name);
 		if (IS_ERR(phy->reset)) {
 			if (PTR_ERR(phy->reset) == -ENOENT)
 				break;
@@ -979,6 +1066,12 @@ static const struct sun4i_usb_phy_cfg sun8i_v3s_cfg = {
 	.phy0_dual_route = true,
 };
 
+static const struct sun4i_usb_phy_cfg sun8i_t153_cfg = {
+	.dedicated_clocks = true,
+	.phy0_dual_route = true,
+	.is_awphy = true,
+};
+
 static const struct sun4i_usb_phy_cfg sun20i_d1_cfg = {
 	.phyctl_offset = REG_PHYCTL_A33,
 	.dedicated_clocks = true,
@@ -1023,6 +1116,7 @@ static const struct of_device_id sun4i_usb_phy_of_match[] = {
 	{ .compatible = "allwinner,sun8i-a83t-usb-phy", .data = &sun8i_a83t_cfg },
 	{ .compatible = "allwinner,sun8i-h3-usb-phy", .data = &sun8i_h3_cfg },
 	{ .compatible = "allwinner,sun8i-r40-usb-phy", .data = &sun8i_r40_cfg },
+	{ .compatible = "allwinner,sun8i-t153-usb-phy", .data = &sun8i_t153_cfg },
 	{ .compatible = "allwinner,sun8i-v3s-usb-phy", .data = &sun8i_v3s_cfg },
 	{ .compatible = "allwinner,sun20i-d1-usb-phy", .data = &sun20i_d1_cfg },
 	{ .compatible = "allwinner,sun50i-a64-usb-phy",
