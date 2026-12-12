@@ -326,6 +326,17 @@ config STM32_RPROC
 
 	  This can be either built-in or a loadable module.
 
+config SUN8I_T153_RPROC
+	tristate "Allwinner T153 E907 remoteproc support"
+	depends on ARCH_SUNXI || COMPILE_TEST
+	depends on MAILBOX
+	help
+	  Say y here to support the XuanTie E907 RISC-V remote processor on
+	  Allwinner T153 (sun8i-t153) SoCs via the remote processor framework.
+
+	  It's safe to say N here if you're not interested in utilizing
+	  the E907 coprocessor.
+
 config TI_K3_DSP_REMOTEPROC
 	tristate "TI K3 DSP remoteproc support"
 	depends on ARCH_K3 || COMPILE_TEST
