@@ -84,6 +84,8 @@ patternProperties:
     description: Aldec, Inc.
   "^alfa-network,.*":
     description: ALFA Network Inc.
+  "^alientek,.*":
+    description: Guangzhou Xingyi Electronic Technology Co., Ltd. (Alientek)
   "^allegro,.*":
     description: Allegro DVT
   "^allegromicro,.*":
