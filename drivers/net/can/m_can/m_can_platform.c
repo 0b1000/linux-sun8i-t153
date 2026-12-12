@@ -8,6 +8,7 @@
 #include <linux/hrtimer.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
 
 #include "m_can.h"
 
@@ -16,6 +17,9 @@ struct m_can_plat_priv {
 
 	void __iomem *base;
 	void __iomem *mram_base;
+	struct clk *mbus_clk;
+	struct reset_control *rst;
+	struct reset_control *sys_rst;
 };
 
 static inline struct m_can_plat_priv *cdev_to_priv(struct m_can_classdev *cdev)
@@ -96,10 +100,36 @@ static int m_can_plat_probe(struct platform_device *pdev)
 	if (ret)
 		goto probe_fail;
 
+	priv->mbus_clk = devm_clk_get_optional_enabled(&pdev->dev, "mbus");
+	if (IS_ERR(priv->mbus_clk)) {
+		ret = PTR_ERR(priv->mbus_clk);
+		goto probe_fail;
+	}
+
+	priv->sys_rst = devm_reset_control_get_optional_shared(&pdev->dev, "sys");
+	if (IS_ERR(priv->sys_rst)) {
+		ret = PTR_ERR(priv->sys_rst);
+		goto probe_fail;
+	}
+
+	priv->rst = devm_reset_control_get_optional_exclusive(&pdev->dev, "can");
+	if (IS_ERR(priv->rst)) {
+		ret = PTR_ERR(priv->rst);
+		goto probe_fail;
+	}
+
+	ret = reset_control_deassert(priv->sys_rst);
+	if (ret)
+		goto probe_fail;
+
+	ret = reset_control_deassert(priv->rst);
+	if (ret)
+		goto err_sys_rst;
+
 	addr = devm_platform_ioremap_resource_byname(pdev, "m_can");
 	if (IS_ERR(addr)) {
 		ret = PTR_ERR(addr);
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	if (device_property_present(mcan_class->dev, "interrupts") ||
@@ -107,7 +137,7 @@ static int m_can_plat_probe(struct platform_device *pdev)
 		irq = platform_get_irq_byname(pdev, "int0");
 		if (irq < 0) {
 			ret = irq;
-			goto probe_fail;
+			goto err_rst;
 		}
 	}
 
@@ -115,20 +145,20 @@ static int m_can_plat_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "message_ram");
 	if (!res) {
 		ret = -ENODEV;
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	mram_addr = devm_ioremap(&pdev->dev, res->start, resource_size(res));
 	if (!mram_addr) {
 		ret = -ENOMEM;
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	transceiver = devm_phy_optional_get(&pdev->dev, NULL);
 	if (IS_ERR(transceiver)) {
 		ret = PTR_ERR(transceiver);
 		dev_err_probe(&pdev->dev, ret, "failed to get phy\n");
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	if (transceiver)
@@ -159,6 +189,10 @@ static int m_can_plat_probe(struct platform_device *pdev)
 
 out_runtime_disable:
 	pm_runtime_disable(mcan_class->dev);
+err_rst:
+	reset_control_assert(priv->rst);
+err_sys_rst:
+	reset_control_assert(priv->sys_rst);
 probe_fail:
 	m_can_class_free_dev(mcan_class->net);
 	return ret;
@@ -181,6 +215,8 @@ static void m_can_plat_remove(struct platform_device *pdev)
 
 	m_can_class_unregister(mcan_class);
 	pm_runtime_disable(mcan_class->dev);
+	reset_control_assert(priv->rst);
+	reset_control_assert(priv->sys_rst);
 	m_can_class_free_dev(mcan_class->net);
 }
 
@@ -219,6 +255,7 @@ static const struct dev_pm_ops m_can_pmops = {
 };
 
 static const struct of_device_id m_can_of_table[] = {
+	{ .compatible = "allwinner,sun8i-t153-can", .data = NULL },
 	{ .compatible = "bosch,m_can", .data = NULL },
 	{ /* sentinel */ },
 };
