@@ -63,12 +63,14 @@ struct tsensor {
 	struct ths_device		*tmdev;
 	struct thermal_zone_device	*tzd;
 	int				id;
+	int				cal_para;
 };
 
 struct ths_thermal_chip {
 	bool            has_mod_clk;
 	bool            has_bus_clk_reset;
 	bool		needs_sram;
+	bool		no_irq;
 	int		sensor_num;
 	int		offset;
 	int		scale;
@@ -112,6 +114,78 @@ static int sun50i_h5_calc_temp(struct ths_device *tmdev,
 		return -1452 * reg / 10 + 259000;
 	else
 		return -1590 * reg / 10 + 276000;
+}
+
+#define SUN8I_T153_SENSOR_DATA_CODE		1707
+#define SUN8I_T153_OFFSET_BELOW			(-2800)
+#define SUN8I_T153_SCALE_BELOW			(-56)
+#define SUN8I_T153_OFFSET_ABOVE			(-2980)
+#define SUN8I_T153_SCALE_ABOVE			(-51)
+
+static int sun8i_t153_calc_temp(struct ths_device *tmdev,
+				int id, int reg)
+{
+	int cal = tmdev->sensor[id].cal_para;
+
+	if (reg > SUN8I_T153_SENSOR_DATA_CODE)
+		return (reg + SUN8I_T153_OFFSET_BELOW + cal) *
+		       SUN8I_T153_SCALE_BELOW;
+
+	return (reg + SUN8I_T153_OFFSET_ABOVE + cal) *
+	       SUN8I_T153_SCALE_ABOVE;
+}
+
+static int sun8i_t153_ths_calibrate(struct ths_device *tmdev,
+				    u16 *caldata, int callen)
+{
+	u32 cal0, cal1;
+	int i, ft_temp, reg, raw_temp;
+
+	if (callen < 8)
+		return -EINVAL;
+
+	cal0 = caldata[0] | ((u32)caldata[1] << 16);
+	cal1 = caldata[2] | ((u32)caldata[3] << 16);
+
+	ft_temp = (cal0 & GENMASK(23, 12)) >> 12;
+	if (!ft_temp)
+		return 0;
+
+	for (i = 0; i < tmdev->chip->sensor_num; i++) {
+		if (i == 0)
+			reg = cal0 & GENMASK(11, 0);
+		else
+			reg = ((cal0 & GENMASK(31, 24)) >> 24) |
+			      ((cal1 & GENMASK(4, 0)) << 8);
+
+		/*
+		 * Factory trim temperature falls in the lower temperature
+		 * segment (> SUN8I_T153_SENSOR_DATA_CODE).
+		 */
+		raw_temp = (reg + SUN8I_T153_OFFSET_BELOW) *
+			   SUN8I_T153_SCALE_BELOW;
+		tmdev->sensor[i].cal_para =
+			(ft_temp * 100 - raw_temp) / SUN8I_T153_SCALE_BELOW;
+	}
+
+	return 0;
+}
+
+static int sun8i_t153_thermal_init(struct ths_device *tmdev)
+{
+	u32 val = GENMASK(tmdev->chip->sensor_num - 1, 0);
+
+	regmap_write(tmdev->regmap, SUN50I_THS_CTRL0,
+		     SUN50I_THS_CTRL0_T_ACQ(48) |
+		     SUN50I_THS_CTRL0_T_SAMPLE_PER(480));
+	regmap_write(tmdev->regmap, SUN50I_H6_THS_MFC,
+		     SUN50I_THS_FILTER_EN | SUN50I_THS_FILTER_TYPE(3));
+	regmap_write(tmdev->regmap, SUN50I_H6_THS_PC, 0);
+	/* Clear pending status (W1C); polled mode keeps THS_DIC disabled. */
+	regmap_write(tmdev->regmap, SUN50I_H6_THS_DIS, val);
+	regmap_update_bits(tmdev->regmap, SUN50I_H6_THS_ENABLE, val, val);
+
+	return 0;
 }
 
 static int sun8i_ths_get_temp(struct thermal_zone_device *tz, int *temp)
@@ -569,9 +643,13 @@ static int sun8i_ths_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	irq = platform_get_irq(pdev, 0);
-	if (irq < 0)
-		return irq;
+	if (!tmdev->chip->no_irq) {
+		irq = platform_get_irq(pdev, 0);
+		if (irq < 0)
+			return irq;
+	} else {
+		irq = -ENXIO;
+	}
 
 	ret = tmdev->chip->init(tmdev);
 	if (ret)
@@ -581,16 +659,18 @@ static int sun8i_ths_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	/*
-	 * Avoid entering the interrupt handler, the thermal device is not
-	 * registered yet, we deffer the registration of the interrupt to
-	 * the end.
-	 */
-	ret = devm_request_threaded_irq(dev, irq, NULL,
-					sun8i_irq_thread,
-					IRQF_ONESHOT, "ths", tmdev);
-	if (ret)
-		return ret;
+	if (irq >= 0) {
+		/*
+		 * Avoid entering the interrupt handler, the thermal device is
+		 * not registered yet, we defer the registration of the
+		 * interrupt to the end.
+		 */
+		ret = devm_request_threaded_irq(dev, irq, NULL,
+						sun8i_irq_thread,
+						IRQF_ONESHOT, "ths", tmdev);
+		if (ret)
+			return ret;
+	}
 
 	return 0;
 }
@@ -708,10 +788,22 @@ static const struct ths_thermal_chip sun50i_h616_ths = {
 	.calc_temp = sun8i_ths_calc_temp,
 };
 
+static const struct ths_thermal_chip sun8i_t153_ths = {
+	.sensor_num = 2,
+	.has_mod_clk = true,
+	.has_bus_clk_reset = true,
+	.no_irq = true,
+	.temp_data_base = SUN50I_H6_THS_TEMP_DATA,
+	.calibrate = sun8i_t153_ths_calibrate,
+	.init = sun8i_t153_thermal_init,
+	.calc_temp = sun8i_t153_calc_temp,
+};
+
 static const struct of_device_id of_ths_match[] = {
 	{ .compatible = "allwinner,sun8i-a83t-ths", .data = &sun8i_a83t_ths },
 	{ .compatible = "allwinner,sun8i-h3-ths", .data = &sun8i_h3_ths },
 	{ .compatible = "allwinner,sun8i-r40-ths", .data = &sun8i_r40_ths },
+	{ .compatible = "allwinner,sun8i-t153-ths", .data = &sun8i_t153_ths },
 	{ .compatible = "allwinner,sun50i-a64-ths", .data = &sun50i_a64_ths },
 	{ .compatible = "allwinner,sun50i-a100-ths", .data = &sun50i_a100_ths },
 	{ .compatible = "allwinner,sun50i-h5-ths", .data = &sun50i_h5_ths },
