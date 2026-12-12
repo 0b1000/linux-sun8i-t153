@@ -8,6 +8,29 @@ title: Allwinner A31 SPI Controller
 
 allOf:
   - $ref: spi-controller.yaml
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: allwinner,sun8i-t153-spi
+    then:
+      patternProperties:
+        "^.*@[0-9a-f]+":
+          type: object
+          properties:
+            spi-rx-bus-width:
+              enum: [1, 2, 4]
+            spi-tx-bus-width:
+              enum: [1, 2, 4]
+    else:
+      patternProperties:
+        "^.*@[0-9a-f]+":
+          type: object
+          properties:
+            spi-rx-bus-width:
+              const: 1
+            spi-tx-bus-width:
+              const: 1
 
 maintainers:
   - Chen-Yu Tsai <wens@csie.org>
@@ -28,6 +51,7 @@ properties:
           - const: allwinner,sun8i-h3-spi
       - items:
           - enum:
+              - allwinner,sun8i-t153-spi
               - allwinner,sun20i-d1-spi
               - allwinner,sun50i-r329-spi-dbi
           - const: allwinner,sun50i-r329-spi
@@ -77,10 +101,10 @@ patternProperties:
           maximum: 4
 
       spi-rx-bus-width:
-        const: 1
+        enum: [1, 2, 4]
 
       spi-tx-bus-width:
-        const: 1
+        enum: [1, 2, 4]
 
 required:
   - compatible
