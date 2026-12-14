@@ -36,6 +36,7 @@ struct	es8389_private {
 
 	u8 mclk_src;
 	enum snd_soc_bias_level bias_level;
+	bool mclk_enabled;
 };
 
 static bool es8389_volatile_register(struct device *dev,
@@ -622,6 +623,29 @@ static int es8389_pcm_hw_params(struct snd_pcm_substream *substream,
 	return 0;
 }
 
+static int es8389_enable_mclk(struct es8389_private *es8389)
+{
+	int ret;
+
+	if (es8389->mclk_enabled)
+		return 0;
+
+	ret = clk_prepare_enable(es8389->mclk);
+	if (!ret)
+		es8389->mclk_enabled = true;
+
+	return ret;
+}
+
+static void es8389_disable_mclk(struct es8389_private *es8389)
+{
+	if (!es8389->mclk_enabled)
+		return;
+
+	clk_disable_unprepare(es8389->mclk);
+	es8389->mclk_enabled = false;
+}
+
 static int es8389_set_bias_level(struct snd_soc_component *component,
 			enum snd_soc_bias_level level)
 {
@@ -630,7 +654,7 @@ static int es8389_set_bias_level(struct snd_soc_component *component,
 
 	switch (level) {
 	case SND_SOC_BIAS_ON:
-		ret = clk_prepare_enable(es8389->mclk);
+		ret = es8389_enable_mclk(es8389);
 		if (ret)
 			return ret;
 
@@ -660,7 +684,7 @@ static int es8389_set_bias_level(struct snd_soc_component *component,
 		usleep_range(8000, 8500);
 		regmap_update_bits(es8389->regmap, ES8389_DAC_INV, 0x80, 0x00);
 
-		clk_disable_unprepare(es8389->mclk);
+		es8389_disable_mclk(es8389);
 		break;
 	case SND_SOC_BIAS_OFF:
 		break;
@@ -862,7 +886,7 @@ static int es8389_probe(struct snd_soc_component *component)
 	if (!es8389->mclk)
 		dev_err(component->dev, "%s, assuming static mclk\n", __func__);
 
-	ret = clk_prepare_enable(es8389->mclk);
+	ret = es8389_enable_mclk(es8389);
 	if (ret) {
 		dev_err(component->dev, "%s, unable to enable mclk\n", __func__);
 		return ret;
@@ -889,6 +913,7 @@ static void es8389_remove(struct snd_soc_component *component)
 	regmap_write(es8389->regmap, ES8389_ISO_CTL, 0xC1);
 	regmap_write(es8389->regmap, ES8389_PULL_DOWN, 0x00);
 
+	es8389_disable_mclk(es8389);
 }
 
 static const struct snd_soc_component_driver soc_codec_dev_es8389 = {
