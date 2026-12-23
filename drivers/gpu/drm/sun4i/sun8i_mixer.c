@@ -779,6 +779,21 @@ static const struct sun8i_mixer_cfg sun8i_r40_mixer1_cfg = {
 	.vi_num		= 1,
 };
 
+static const struct sun8i_mixer_cfg sun8i_t153_mixer0_cfg = {
+	.lay_cfg = {
+		.ccsc		= CCSC_D1_MIXER0_LAYOUT,
+		.de_type	= SUN8I_MIXER_DE2,
+		.vi_scaler_num	= 1,
+		.scaler_mask	= 0x3,
+		.scanline_yuv	= 2048,
+		.de2_fcc_alpha	= 1,
+	},
+	.de_type	= SUN8I_MIXER_DE2,
+	.mod_rate	= 300000000,
+	.ui_num		= 1,
+	.vi_num		= 1,
+};
+
 static const struct sun8i_mixer_cfg sun8i_v3s_mixer_cfg = {
 	.lay_cfg = {
 		.ccsc		= CCSC_MIXER0_LAYOUT,
@@ -899,6 +914,10 @@ static const struct of_device_id sun8i_mixer_of_table[] = {
 	{
 		.compatible = "allwinner,sun8i-r40-de2-mixer-1",
 		.data = &sun8i_r40_mixer1_cfg,
+	},
+	{
+		.compatible = "allwinner,sun8i-t153-de2-mixer-0",
+		.data = &sun8i_t153_mixer0_cfg,
 	},
 	{
 		.compatible = "allwinner,sun8i-v3s-de2-mixer",
