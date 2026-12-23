@@ -339,6 +339,12 @@ static const struct sun4i_pwm_data sun50i_a64_pwm_data = {
 	.npwm = 1,
 };
 
+static const struct sun4i_pwm_data sun8i_t153_pwm_data = {
+	.has_prescaler_bypass = true,
+	.has_direct_mod_clk_output = true,
+	.npwm = 8,
+};
+
 static const struct sun4i_pwm_data sun50i_h6_pwm_data = {
 	.has_prescaler_bypass = true,
 	.has_direct_mod_clk_output = true,
@@ -361,6 +367,9 @@ static const struct of_device_id sun4i_pwm_dt_ids[] = {
 	}, {
 		.compatible = "allwinner,sun8i-h3-pwm",
 		.data = &sun4i_pwm_single_bypass,
+	}, {
+		.compatible = "allwinner,sun8i-t153-pwm",
+		.data = &sun8i_t153_pwm_data,
 	}, {
 		.compatible = "allwinner,sun50i-a64-pwm",
 		.data = &sun50i_a64_pwm_data,
