@@ -18,6 +18,8 @@
 #include <linux/spinlock.h>
 
 #define NUM_CHANS		8
+#define SUN8I_T153_NUM_CHANS	4
+#define SUN8I_T153_FIFO_DEPTH	8
 
 #define CTRL_REG(n)		(0x0000 + 0x4 * ((n) / 4))
 #define CTRL_RX(n)		BIT(0 + 8 * ((n) % 4))
@@ -41,13 +43,30 @@
 
 #define MSG_DATA_REG(n)		(0x0180 + 0x4 * (n))
 
+/* Allwinner T153 (sun8i-t153) multi-user message box registers */
+#define SUN8I_T153_RD_IRQ_EN_REG	0x0020
+#define SUN8I_T153_RD_IRQ_STAT_REG	0x0024
+#define SUN8I_T153_MSG_STAT_REG(n)	(0x0060 + 0x4 * (n))
+#define SUN8I_T153_MSG_STAT_MASK	GENMASK(3, 0)
+#define SUN8I_T153_MSG_DATA_REG(n)	(0x0070 + 0x4 * (n))
+
 #define mbox_dbg(mbox, ...)	dev_dbg((mbox)->controller.dev, __VA_ARGS__)
+
+struct sun6i_msgbox_variant {
+	unsigned int num_chans;
+	bool has_remote_regs;
+	const struct mbox_chan_ops *ops;
+	irq_handler_t irq_handler;
+	unsigned int irq_en_reg;
+};
 
 struct sun6i_msgbox {
 	struct mbox_controller controller;
+	const struct sun6i_msgbox_variant *variant;
 	struct clk *clk;
 	spinlock_t lock;
 	void __iomem *regs;
+	void __iomem *remote_regs;
 };
 
 static bool sun6i_msgbox_last_tx_done(struct mbox_chan *chan);
@@ -192,6 +211,137 @@ static const struct mbox_chan_ops sun6i_msgbox_chan_ops = {
 	.peek_data    = sun6i_msgbox_peek_data,
 };
 
+static bool sun8i_t153_msgbox_peek_data(struct mbox_chan *chan)
+{
+	struct sun6i_msgbox *mbox = to_sun6i_msgbox(chan);
+	int n = channel_number(chan);
+
+	return readl(mbox->regs + SUN8I_T153_MSG_STAT_REG(n)) &
+	       SUN8I_T153_MSG_STAT_MASK;
+}
+
+static irqreturn_t sun8i_t153_msgbox_irq(int irq, void *dev_id)
+{
+	struct sun6i_msgbox *mbox = dev_id;
+	u32 status;
+	int n;
+
+	status = readl(mbox->regs + SUN8I_T153_RD_IRQ_EN_REG) &
+		 readl(mbox->regs + SUN8I_T153_RD_IRQ_STAT_REG);
+
+	if (!(status & RX_IRQ_MASK))
+		return IRQ_NONE;
+
+	for (n = 0; n < mbox->variant->num_chans; ++n) {
+		struct mbox_chan *chan = &mbox->controller.chans[n];
+
+		if (!(status & RX_IRQ(n)))
+			continue;
+
+		while (sun8i_t153_msgbox_peek_data(chan)) {
+			u32 msg = readl(mbox->regs + SUN8I_T153_MSG_DATA_REG(n));
+
+			mbox_dbg(mbox, "Channel %d received 0x%08x\n", n, msg);
+			mbox_chan_received_data(chan, &msg);
+		}
+
+		writel(RX_IRQ(n), mbox->regs + SUN8I_T153_RD_IRQ_STAT_REG);
+	}
+
+	return IRQ_HANDLED;
+}
+
+static int sun8i_t153_msgbox_send_data(struct mbox_chan *chan, void *data)
+{
+	struct sun6i_msgbox *mbox = to_sun6i_msgbox(chan);
+	int n = channel_number(chan);
+	u32 msg = *(u32 *)data;
+	u32 count;
+
+	count = readl(mbox->remote_regs + SUN8I_T153_MSG_STAT_REG(n)) &
+		SUN8I_T153_MSG_STAT_MASK;
+	if (count >= SUN8I_T153_FIFO_DEPTH)
+		return -EBUSY;
+
+	writel(msg, mbox->remote_regs + SUN8I_T153_MSG_DATA_REG(n));
+	mbox_dbg(mbox, "Channel %d sent 0x%08x\n", n, msg);
+
+	return 0;
+}
+
+static int sun8i_t153_msgbox_startup(struct mbox_chan *chan)
+{
+	struct sun6i_msgbox *mbox = to_sun6i_msgbox(chan);
+	int n = channel_number(chan);
+	unsigned long flags;
+
+	while (sun8i_t153_msgbox_peek_data(chan))
+		readl(mbox->regs + SUN8I_T153_MSG_DATA_REG(n));
+	writel(RX_IRQ(n), mbox->regs + SUN8I_T153_RD_IRQ_STAT_REG);
+
+	spin_lock_irqsave(&mbox->lock, flags);
+	writel(readl(mbox->regs + SUN8I_T153_RD_IRQ_EN_REG) | RX_IRQ(n),
+	       mbox->regs + SUN8I_T153_RD_IRQ_EN_REG);
+	spin_unlock_irqrestore(&mbox->lock, flags);
+
+	mbox_dbg(mbox, "Channel %d startup complete\n", n);
+
+	return 0;
+}
+
+static void sun8i_t153_msgbox_shutdown(struct mbox_chan *chan)
+{
+	struct sun6i_msgbox *mbox = to_sun6i_msgbox(chan);
+	int n = channel_number(chan);
+	unsigned long flags;
+
+	spin_lock_irqsave(&mbox->lock, flags);
+	writel(readl(mbox->regs + SUN8I_T153_RD_IRQ_EN_REG) & ~RX_IRQ(n),
+	       mbox->regs + SUN8I_T153_RD_IRQ_EN_REG);
+	spin_unlock_irqrestore(&mbox->lock, flags);
+
+	while (sun8i_t153_msgbox_peek_data(chan))
+		readl(mbox->regs + SUN8I_T153_MSG_DATA_REG(n));
+	writel(RX_IRQ(n), mbox->regs + SUN8I_T153_RD_IRQ_STAT_REG);
+
+	mbox_dbg(mbox, "Channel %d shutdown complete\n", n);
+}
+
+static bool sun8i_t153_msgbox_last_tx_done(struct mbox_chan *chan)
+{
+	struct sun6i_msgbox *mbox = to_sun6i_msgbox(chan);
+	int n = channel_number(chan);
+	u32 count;
+
+	count = readl(mbox->remote_regs + SUN8I_T153_MSG_STAT_REG(n)) &
+		SUN8I_T153_MSG_STAT_MASK;
+
+	return count < SUN8I_T153_FIFO_DEPTH;
+}
+
+static const struct mbox_chan_ops sun8i_t153_msgbox_chan_ops = {
+	.send_data    = sun8i_t153_msgbox_send_data,
+	.startup      = sun8i_t153_msgbox_startup,
+	.shutdown     = sun8i_t153_msgbox_shutdown,
+	.last_tx_done = sun8i_t153_msgbox_last_tx_done,
+	.peek_data    = sun8i_t153_msgbox_peek_data,
+};
+
+static const struct sun6i_msgbox_variant sun6i_a31_msgbox_variant = {
+	.num_chans	= NUM_CHANS,
+	.ops		= &sun6i_msgbox_chan_ops,
+	.irq_handler	= sun6i_msgbox_irq,
+	.irq_en_reg	= LOCAL_IRQ_EN_REG,
+};
+
+static const struct sun6i_msgbox_variant sun8i_t153_msgbox_variant = {
+	.num_chans		= SUN8I_T153_NUM_CHANS,
+	.has_remote_regs	= true,
+	.ops			= &sun8i_t153_msgbox_chan_ops,
+	.irq_handler		= sun8i_t153_msgbox_irq,
+	.irq_en_reg		= SUN8I_T153_RD_IRQ_EN_REG,
+};
+
 static int sun6i_msgbox_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -204,11 +354,16 @@ static int sun6i_msgbox_probe(struct platform_device *pdev)
 	if (!mbox)
 		return -ENOMEM;
 
-	chans = devm_kcalloc(dev, NUM_CHANS, sizeof(*chans), GFP_KERNEL);
+	mbox->variant = of_device_get_match_data(dev);
+	if (!mbox->variant)
+		return -ENODEV;
+
+	chans = devm_kcalloc(dev, mbox->variant->num_chans, sizeof(*chans),
+			     GFP_KERNEL);
 	if (!chans)
 		return -ENOMEM;
 
-	for (i = 0; i < NUM_CHANS; ++i)
+	for (i = 0; i < mbox->variant->num_chans; ++i)
 		chans[i].con_priv = mbox;
 
 	mbox->clk = devm_clk_get(dev, NULL);
@@ -252,18 +407,29 @@ static int sun6i_msgbox_probe(struct platform_device *pdev)
 		goto err_disable_unprepare;
 	}
 
+	if (mbox->variant->has_remote_regs) {
+		mbox->remote_regs = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(mbox->remote_regs)) {
+			ret = PTR_ERR(mbox->remote_regs);
+			dev_err(dev, "Failed to map remote MMIO resource: %d\n",
+				ret);
+			goto err_disable_unprepare;
+		}
+	}
+
 	/* Disable all IRQs for this end of the msgbox. */
-	writel(0, mbox->regs + LOCAL_IRQ_EN_REG);
+	writel(0, mbox->regs + mbox->variant->irq_en_reg);
 
 	ret = devm_request_irq(dev, irq_of_parse_and_map(dev->of_node, 0),
-			       sun6i_msgbox_irq, 0, dev_name(dev), mbox);
+			       mbox->variant->irq_handler, 0, dev_name(dev),
+			       mbox);
 	if (ret)
 		goto err_disable_unprepare;
 
 	mbox->controller.dev           = dev;
-	mbox->controller.ops           = &sun6i_msgbox_chan_ops;
+	mbox->controller.ops           = mbox->variant->ops;
 	mbox->controller.chans         = chans;
-	mbox->controller.num_chans     = NUM_CHANS;
+	mbox->controller.num_chans     = mbox->variant->num_chans;
 	mbox->controller.txdone_irq    = false;
 	mbox->controller.txdone_poll   = true;
 	mbox->controller.txpoll_period = 5;
@@ -295,7 +461,8 @@ static void sun6i_msgbox_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sun6i_msgbox_of_match[] = {
-	{ .compatible = "allwinner,sun6i-a31-msgbox", },
+	{ .compatible = "allwinner,sun6i-a31-msgbox", .data = &sun6i_a31_msgbox_variant },
+	{ .compatible = "allwinner,sun8i-t153-msgbox", .data = &sun8i_t153_msgbox_variant },
 	{},
 };
 MODULE_DEVICE_TABLE(of, sun6i_msgbox_of_match);
