@@ -6,16 +6,26 @@
 // Copyright (C) 2018-19 Texas Instruments Incorporated - http://www.ti.com/
 
 #include <linux/hrtimer.h>
+#include <linux/of.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
 
 #include "m_can.h"
+
+struct m_can_plat_quirks {
+	bool has_mbus_clk;
+	bool has_dual_reset;
+};
 
 struct m_can_plat_priv {
 	struct m_can_classdev cdev;
 
 	void __iomem *base;
 	void __iomem *mram_base;
+	struct clk *mbus_clk;
+	struct reset_control *rst;
+	struct reset_control *sys_rst;
 };
 
 static inline struct m_can_plat_priv *cdev_to_priv(struct m_can_classdev *cdev)
@@ -77,6 +87,7 @@ static const struct m_can_ops m_can_plat_ops = {
 
 static int m_can_plat_probe(struct platform_device *pdev)
 {
+	const struct m_can_plat_quirks *quirks;
 	struct m_can_classdev *mcan_class;
 	struct m_can_plat_priv *priv;
 	struct resource *res;
@@ -84,6 +95,8 @@ static int m_can_plat_probe(struct platform_device *pdev)
 	void __iomem *mram_addr;
 	struct phy *transceiver;
 	int irq = 0, ret = 0;
+
+	quirks = of_device_get_match_data(&pdev->dev);
 
 	mcan_class = m_can_class_allocate_dev(&pdev->dev,
 					      sizeof(struct m_can_plat_priv));
@@ -96,10 +109,41 @@ static int m_can_plat_probe(struct platform_device *pdev)
 	if (ret)
 		goto probe_fail;
 
+	if (quirks && quirks->has_mbus_clk) {
+		priv->mbus_clk = devm_clk_get_optional(&pdev->dev, "mbus");
+		if (IS_ERR(priv->mbus_clk)) {
+			ret = PTR_ERR(priv->mbus_clk);
+			goto probe_fail;
+		}
+	}
+
+	if (quirks && quirks->has_dual_reset) {
+		priv->sys_rst = devm_reset_control_get_optional_shared(&pdev->dev, "sys");
+		if (IS_ERR(priv->sys_rst)) {
+			ret = PTR_ERR(priv->sys_rst);
+			goto probe_fail;
+		}
+
+		/* m_can.c:2523 also requests reset index 0 as shared */
+		priv->rst = devm_reset_control_get_optional_shared(&pdev->dev, "can");
+		if (IS_ERR(priv->rst)) {
+			ret = PTR_ERR(priv->rst);
+			goto probe_fail;
+		}
+
+		ret = reset_control_deassert(priv->sys_rst);
+		if (ret)
+			goto probe_fail;
+
+		ret = reset_control_deassert(priv->rst);
+		if (ret)
+			goto err_sys_rst;
+	}
+
 	addr = devm_platform_ioremap_resource_byname(pdev, "m_can");
 	if (IS_ERR(addr)) {
 		ret = PTR_ERR(addr);
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	if (device_property_present(mcan_class->dev, "interrupts") ||
@@ -107,7 +151,7 @@ static int m_can_plat_probe(struct platform_device *pdev)
 		irq = platform_get_irq_byname(pdev, "int0");
 		if (irq < 0) {
 			ret = irq;
-			goto probe_fail;
+			goto err_rst;
 		}
 	}
 
@@ -115,20 +159,20 @@ static int m_can_plat_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "message_ram");
 	if (!res) {
 		ret = -ENODEV;
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	mram_addr = devm_ioremap(&pdev->dev, res->start, resource_size(res));
 	if (!mram_addr) {
 		ret = -ENOMEM;
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	transceiver = devm_phy_optional_get(&pdev->dev, NULL);
 	if (IS_ERR(transceiver)) {
 		ret = PTR_ERR(transceiver);
 		dev_err_probe(&pdev->dev, ret, "failed to get phy\n");
-		goto probe_fail;
+		goto err_rst;
 	}
 
 	if (transceiver)
@@ -159,6 +203,10 @@ static int m_can_plat_probe(struct platform_device *pdev)
 
 out_runtime_disable:
 	pm_runtime_disable(mcan_class->dev);
+err_rst:
+	reset_control_assert(priv->rst);
+err_sys_rst:
+	reset_control_assert(priv->sys_rst);
 probe_fail:
 	m_can_class_free_dev(mcan_class->net);
 	return ret;
@@ -181,6 +229,8 @@ static void m_can_plat_remove(struct platform_device *pdev)
 
 	m_can_class_unregister(mcan_class);
 	pm_runtime_disable(mcan_class->dev);
+	reset_control_assert(priv->rst);
+	reset_control_assert(priv->sys_rst);
 	m_can_class_free_dev(mcan_class->net);
 }
 
@@ -191,6 +241,7 @@ static int __maybe_unused m_can_runtime_suspend(struct device *dev)
 
 	clk_disable_unprepare(mcan_class->cclk);
 	clk_disable_unprepare(mcan_class->hclk);
+	clk_disable_unprepare(priv->mbus_clk);
 
 	return 0;
 }
@@ -201,16 +252,31 @@ static int __maybe_unused m_can_runtime_resume(struct device *dev)
 	struct m_can_classdev *mcan_class = &priv->cdev;
 	int err;
 
-	err = clk_prepare_enable(mcan_class->hclk);
+	err = clk_prepare_enable(priv->mbus_clk);
 	if (err)
 		return err;
 
+	err = clk_prepare_enable(mcan_class->hclk);
+	if (err)
+		goto err_mbus;
+
 	err = clk_prepare_enable(mcan_class->cclk);
 	if (err)
-		clk_disable_unprepare(mcan_class->hclk);
+		goto err_hclk;
 
+	return 0;
+
+err_hclk:
+	clk_disable_unprepare(mcan_class->hclk);
+err_mbus:
+	clk_disable_unprepare(priv->mbus_clk);
 	return err;
 }
+
+static const struct m_can_plat_quirks sun8i_t153_can_quirks = {
+	.has_mbus_clk = true,
+	.has_dual_reset = true,
+};
 
 static const struct dev_pm_ops m_can_pmops = {
 	SET_RUNTIME_PM_OPS(m_can_runtime_suspend,
@@ -219,6 +285,7 @@ static const struct dev_pm_ops m_can_pmops = {
 };
 
 static const struct of_device_id m_can_of_table[] = {
+	{ .compatible = "allwinner,sun8i-t153-can", .data = &sun8i_t153_can_quirks },
 	{ .compatible = "bosch,m_can", .data = NULL },
 	{ /* sentinel */ },
 };
