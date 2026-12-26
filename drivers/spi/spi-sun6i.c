@@ -13,6 +13,7 @@
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -111,6 +112,8 @@ struct sun6i_spi {
 	const u8		*tx_buf;
 	u8			*rx_buf;
 	int			len;
+	u32			cur_speed_hz;
+	u32			cur_effective_speed_hz;
 	const struct sun6i_spi_cfg *cfg;
 };
 
@@ -208,6 +211,142 @@ static void sun6i_spi_dma_rx_cb(void *param)
 	complete(&sspi->dma_rx_done);
 }
 
+static int sun6i_spi_reset_fifo(struct sun6i_spi *sspi)
+{
+	u32 reg = SUN6I_FIFO_CTL_RF_RST | SUN6I_FIFO_CTL_TF_RST;
+
+	sun6i_spi_write(sspi, SUN6I_FIFO_CTL_REG, reg);
+
+	return readl_poll_timeout_atomic(sspi->base_addr + SUN6I_FIFO_CTL_REG,
+					 reg,
+					 !(reg & (SUN6I_FIFO_CTL_RF_RST |
+						  SUN6I_FIFO_CTL_TF_RST)),
+					 1, 1000);
+}
+
+static int sun6i_spi_set_speed(struct sun6i_spi *sspi, u32 speed_hz,
+			       u32 *effective_speed_hz)
+{
+	unsigned int div, div_cdr1, div_cdr2;
+	int ret;
+	u32 reg;
+
+	if (!speed_hz)
+		return -EINVAL;
+
+	if (sspi->cfg->has_clk_ctl) {
+		unsigned int mclk_rate = clk_get_rate(sspi->mclk);
+
+		/* Ensure that we have a parent clock fast enough */
+		if (mclk_rate < (2 * speed_hz)) {
+			ret = clk_set_rate(sspi->mclk, 2 * speed_hz);
+			if (ret)
+				return ret;
+			mclk_rate = clk_get_rate(sspi->mclk);
+		}
+
+		if (!mclk_rate)
+			return -EINVAL;
+
+		/*
+		 * Setup clock divider.
+		 *
+		 * We have two choices there. Either we can use the clock
+		 * divide rate 1, which is calculated thanks to this formula:
+		 * SPI_CLK = MOD_CLK / (2 ^ cdr)
+		 * Or we can use CDR2, which is calculated with the formula:
+		 * SPI_CLK = MOD_CLK / (2 * (cdr + 1))
+		 * Whether we use the former or the latter is set through the
+		 * DRS bit.
+		 *
+		 * First try CDR2, and if we can't reach the expected
+		 * frequency, fall back to CDR1.
+		 */
+		div_cdr1 = DIV_ROUND_UP(mclk_rate, speed_hz);
+		div_cdr2 = DIV_ROUND_UP(div_cdr1, 2);
+		if (div_cdr2 <= (SUN6I_CLK_CTL_CDR2_MASK + 1)) {
+			reg = SUN6I_CLK_CTL_CDR2(div_cdr2 - 1) |
+			      SUN6I_CLK_CTL_DRS;
+			sun6i_spi_write(sspi, SUN6I_CLK_CTL_REG, reg);
+			*effective_speed_hz = mclk_rate / (2 * div_cdr2);
+			return 0;
+		}
+
+		div = min(SUN6I_CLK_CTL_CDR1_MASK, order_base_2(div_cdr1));
+		reg = SUN6I_CLK_CTL_CDR1(div);
+		sun6i_spi_write(sspi, SUN6I_CLK_CTL_REG, reg);
+		*effective_speed_hz = mclk_rate / (1 << div);
+		return 0;
+	}
+
+	if (speed_hz != sspi->cur_speed_hz) {
+		unsigned long eff_rate;
+
+		ret = clk_set_rate(sspi->mclk, speed_hz);
+		if (ret)
+			return ret;
+
+		eff_rate = clk_get_rate(sspi->mclk);
+		if (!eff_rate)
+			return -EINVAL;
+
+		sspi->cur_effective_speed_hz = eff_rate;
+		sspi->cur_speed_hz = speed_hz;
+
+		/*
+		 * Configure work mode.
+		 *
+		 * There are three work modes depending on the
+		 * controller clock frequency:
+		 * - normal sample mode           : CLK <= 24MHz SDM=1 SDC=0
+		 * - delay half-cycle sample mode : CLK <= 40MHz SDM=0 SDC=0
+		 * - delay one-cycle sample mode  : CLK >= 80MHz SDM=0 SDC=1
+		 */
+		reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
+		reg &= ~(SUN6I_TFR_CTL_SDM | SUN6I_TFR_CTL_SDC);
+		if (sspi->cur_effective_speed_hz <= 24000000)
+			reg |= SUN6I_TFR_CTL_SDM;
+		else if (sspi->cur_effective_speed_hz >= 80000000)
+			reg |= SUN6I_TFR_CTL_SDC;
+
+		sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+	}
+
+	*effective_speed_hz = sspi->cur_effective_speed_hz;
+	return 0;
+}
+
+static void sun6i_spi_setup_tfr_ctl(struct sun6i_spi *sspi,
+				    struct spi_device *spi, bool discard_rx)
+{
+	u32 reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
+
+	if (spi->mode & SPI_CPOL)
+		reg |= SUN6I_TFR_CTL_CPOL;
+	else
+		reg &= ~SUN6I_TFR_CTL_CPOL;
+
+	if (spi->mode & SPI_CPHA)
+		reg |= SUN6I_TFR_CTL_CPHA;
+	else
+		reg &= ~SUN6I_TFR_CTL_CPHA;
+
+	if (spi->mode & SPI_LSB_FIRST)
+		reg |= SUN6I_TFR_CTL_FBS;
+	else
+		reg &= ~SUN6I_TFR_CTL_FBS;
+
+	if (discard_rx)
+		reg |= SUN6I_TFR_CTL_DHB;
+	else
+		reg &= ~SUN6I_TFR_CTL_DHB;
+
+	/* We want to control the chip select manually */
+	reg |= SUN6I_TFR_CTL_CS_MANUAL;
+
+	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+}
+
 static int sun6i_spi_prepare_dma(struct sun6i_spi *sspi,
 				 struct spi_transfer *tfr)
 {
@@ -277,7 +416,6 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
 				  struct spi_transfer *tfr)
 {
 	struct sun6i_spi *sspi = spi_controller_get_devdata(host);
-	unsigned int div, div_cdr1, div_cdr2;
 	unsigned long time_left;
 	unsigned int start, end, tx_time;
 	unsigned int trig_level;
@@ -300,8 +438,11 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
 	sun6i_spi_write(sspi, SUN6I_INT_STA_REG, ~0);
 
 	/* Reset FIFO */
-	sun6i_spi_write(sspi, SUN6I_FIFO_CTL_REG,
-			SUN6I_FIFO_CTL_RF_RST | SUN6I_FIFO_CTL_TF_RST);
+	ret = sun6i_spi_reset_fifo(sspi);
+	if (ret) {
+		dev_warn(&host->dev, "timeout waiting for FIFO reset\n");
+		return ret;
+	}
 
 	reg = 0;
 
@@ -334,99 +475,16 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
 
 	/*
 	 * Setup the transfer control register: Chip Select,
-	 * polarities, etc.
+	 * polarities, etc. If it's a TX only transfer, discard RX data.
 	 */
-	reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
-
-	if (spi->mode & SPI_CPOL)
-		reg |= SUN6I_TFR_CTL_CPOL;
-	else
-		reg &= ~SUN6I_TFR_CTL_CPOL;
-
-	if (spi->mode & SPI_CPHA)
-		reg |= SUN6I_TFR_CTL_CPHA;
-	else
-		reg &= ~SUN6I_TFR_CTL_CPHA;
-
-	if (spi->mode & SPI_LSB_FIRST)
-		reg |= SUN6I_TFR_CTL_FBS;
-	else
-		reg &= ~SUN6I_TFR_CTL_FBS;
-
-	/*
-	 * If it's a TX only transfer, we don't want to fill the RX
-	 * FIFO with bogus data
-	 */
-	if (sspi->rx_buf) {
-		reg &= ~SUN6I_TFR_CTL_DHB;
+	sun6i_spi_setup_tfr_ctl(sspi, spi, !sspi->rx_buf);
+	if (sspi->rx_buf)
 		rx_len = tfr->len;
-	} else {
-		reg |= SUN6I_TFR_CTL_DHB;
-	}
 
-	/* We want to control the chip select manually */
-	reg |= SUN6I_TFR_CTL_CS_MANUAL;
-
-	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
-
-	if (sspi->cfg->has_clk_ctl) {
-		unsigned int mclk_rate = clk_get_rate(sspi->mclk);
-
-		/* Ensure that we have a parent clock fast enough */
-		if (mclk_rate < (2 * tfr->speed_hz)) {
-			clk_set_rate(sspi->mclk, 2 * tfr->speed_hz);
-			mclk_rate = clk_get_rate(sspi->mclk);
-		}
-
-		/*
-		 * Setup clock divider.
-		 *
-		 * We have two choices there. Either we can use the clock
-		 * divide rate 1, which is calculated thanks to this formula:
-		 * SPI_CLK = MOD_CLK / (2 ^ cdr)
-		 * Or we can use CDR2, which is calculated with the formula:
-		 * SPI_CLK = MOD_CLK / (2 * (cdr + 1))
-		 * Wether we use the former or the latter is set through the
-		 * DRS bit.
-		 *
-		 * First try CDR2, and if we can't reach the expected
-		 * frequency, fall back to CDR1.
-		 */
-		div_cdr1 = DIV_ROUND_UP(mclk_rate, tfr->speed_hz);
-		div_cdr2 = DIV_ROUND_UP(div_cdr1, 2);
-		if (div_cdr2 <= (SUN6I_CLK_CTL_CDR2_MASK + 1)) {
-			reg = SUN6I_CLK_CTL_CDR2(div_cdr2 - 1) | SUN6I_CLK_CTL_DRS;
-			tfr->effective_speed_hz = mclk_rate / (2 * div_cdr2);
-		} else {
-			div = min(SUN6I_CLK_CTL_CDR1_MASK, order_base_2(div_cdr1));
-			reg = SUN6I_CLK_CTL_CDR1(div);
-			tfr->effective_speed_hz = mclk_rate / (1 << div);
-		}
-
-		sun6i_spi_write(sspi, SUN6I_CLK_CTL_REG, reg);
-	} else {
-		clk_set_rate(sspi->mclk, tfr->speed_hz);
-		tfr->effective_speed_hz = clk_get_rate(sspi->mclk);
-
-		/*
-		 * Configure work mode.
-		 *
-		 * There are three work modes depending on the controller clock
-		 * frequency:
-		 * - normal sample mode           : CLK <= 24MHz SDM=1 SDC=0
-		 * - delay half-cycle sample mode : CLK <= 40MHz SDM=0 SDC=0
-		 * - delay one-cycle sample mode  : CLK >= 80MHz SDM=0 SDC=1
-		 */
-		reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
-		reg &= ~(SUN6I_TFR_CTL_SDM | SUN6I_TFR_CTL_SDC);
-
-		if (tfr->effective_speed_hz <= 24000000)
-			reg |= SUN6I_TFR_CTL_SDM;
-		else if (tfr->effective_speed_hz >= 80000000)
-			reg |= SUN6I_TFR_CTL_SDC;
-
-		sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
-	}
+	ret = sun6i_spi_set_speed(sspi, tfr->speed_hz,
+				  &tfr->effective_speed_hz);
+	if (ret)
+		return ret;
 
 	/* Finally enable the bus - doing so before might raise SCK to HIGH */
 	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);
@@ -531,6 +589,10 @@ static irqreturn_t sun6i_spi_handler(int irq, void *dev_id)
 	struct sun6i_spi *sspi = dev_id;
 	u32 status = sun6i_spi_read(sspi, SUN6I_INT_STA_REG);
 
+	status &= sun6i_spi_read(sspi, SUN6I_INT_CTL_REG);
+	if (!status)
+		return IRQ_NONE;
+
 	/* Transfer complete */
 	if (status & SUN6I_INT_CTL_TC) {
 		sun6i_spi_write(sspi, SUN6I_INT_STA_REG, SUN6I_INT_CTL_TC);
@@ -589,6 +651,8 @@ static int sun6i_spi_runtime_resume(struct device *dev)
 
 	sun6i_spi_write(sspi, SUN6I_GBL_CTL_REG,
 			SUN6I_GBL_CTL_MASTER | SUN6I_GBL_CTL_TP);
+	sspi->cur_speed_hz = 0;
+	sspi->cur_effective_speed_hz = 0;
 
 	return 0;
 
@@ -608,6 +672,8 @@ static int sun6i_spi_runtime_suspend(struct device *dev)
 	reset_control_assert(sspi->rstc);
 	clk_disable_unprepare(sspi->mclk);
 	clk_disable_unprepare(sspi->hclk);
+	sspi->cur_speed_hz = 0;
+	sspi->cur_effective_speed_hz = 0;
 
 	return 0;
 }
