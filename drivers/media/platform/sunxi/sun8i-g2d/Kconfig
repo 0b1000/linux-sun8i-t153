@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+config VIDEO_SUN8I_G2D
+	tristate "Allwinner T153 G2D200 2D graphics accelerator driver"
+	depends on V4L_MEM2MEM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_SUNXI || COMPILE_TEST
+	depends on COMMON_CLK && RESET_CONTROLLER && OF
+	depends on PM
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Support for the Allwinner T153 G2D200 2D graphics accelerator
+	  (mixer, scaler, CSC, and rotate/flip via RCQ hyper-thread 0)
+	  exposed as a V4L2 mem2mem device.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called sun8i-g2d.
