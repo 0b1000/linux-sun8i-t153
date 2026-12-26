@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0
+
+config DRM_XFZ1986
+	tristate "xfz1986 USB display support"
+	depends on DRM && USB && MMU
+	select DRM_CLIENT_SELECTION
+	select DRM_KMS_HELPER
+	select DRM_GEM_SHMEM_HELPER
+	help
+	  Choose this option if you have a USB display using the xfz1986
+	  v2.0 vendor protocol (RGB565, RGB888, or baseline JPEG).
+	  To compile this driver as a module, choose M here.

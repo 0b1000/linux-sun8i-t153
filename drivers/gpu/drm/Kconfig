@@ -363,6 +363,7 @@ source "drivers/gpu/drm/vkms/Kconfig"
 source "drivers/gpu/drm/vmwgfx/Kconfig"
 source "drivers/gpu/drm/xe/Kconfig"
 source "drivers/gpu/drm/xen/Kconfig"
+source "drivers/gpu/drm/xfz1986/Kconfig"
 source "drivers/gpu/drm/xlnx/Kconfig"
 
 endif
