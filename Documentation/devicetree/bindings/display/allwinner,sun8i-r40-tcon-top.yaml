@@ -61,7 +61,13 @@ properties:
     maxItems: 3
 
   resets:
-    maxItems: 1
+    minItems: 1
+    maxItems: 2
+
+  reset-names:
+    items:
+      - const: bus
+      - const: reg
 
   ports:
     $ref: /schemas/graph.yaml#/properties/ports
@@ -160,6 +166,11 @@ allOf:
 
     then:
       properties:
+        resets:
+          maxItems: 1
+
+        reset-names: false
+
         ports:
           required:
             - port@4
@@ -186,6 +197,14 @@ allOf:
         clock-output-names:
           items:
             - description: DSI output clock name
+
+        resets:
+          items:
+            - description: The TCON TOP bus reset
+            - description: The TCON TOP register bus reset
+
+      required:
+        - reset-names
 
   - if:
       properties:
