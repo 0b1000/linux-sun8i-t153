@@ -31,6 +31,7 @@
 #define SUN6I_GBL_CTL_REG		0x04
 #define SUN6I_GBL_CTL_BUS_ENABLE		BIT(0)
 #define SUN6I_GBL_CTL_MASTER			BIT(1)
+#define SUN6I_GBL_CTL_MODE_SEL			BIT(2)
 #define SUN6I_GBL_CTL_TP			BIT(7)
 #define SUN6I_GBL_CTL_RST			BIT(31)
 
@@ -46,6 +47,7 @@
 #define SUN6I_TFR_CTL_SDC			BIT(11)
 #define SUN6I_TFR_CTL_FBS			BIT(12)
 #define SUN6I_TFR_CTL_SDM			BIT(13)
+#define SUN6I_TFR_CTL_SDC1			BIT(15)
 #define SUN6I_TFR_CTL_XCH			BIT(31)
 
 #define SUN6I_INT_CTL_REG		0x10
@@ -94,6 +96,8 @@
 struct sun6i_spi_cfg {
 	unsigned long		fifo_depth;
 	bool			has_clk_ctl;
+	bool			has_new_sample_mode;
+	bool			has_rx_dma_4byte;
 	u32			mode_bits;
 };
 
@@ -293,21 +297,33 @@ static int sun6i_spi_set_speed(struct sun6i_spi *sspi, u32 speed_hz,
 		sspi->cur_effective_speed_hz = eff_rate;
 		sspi->cur_speed_hz = speed_hz;
 
-		/*
-		 * Configure work mode.
-		 *
-		 * There are three work modes depending on the
-		 * controller clock frequency:
-		 * - normal sample mode           : CLK <= 24MHz SDM=1 SDC=0
-		 * - delay half-cycle sample mode : CLK <= 40MHz SDM=0 SDC=0
-		 * - delay one-cycle sample mode  : CLK >= 80MHz SDM=0 SDC=1
-		 */
 		reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
-		reg &= ~(SUN6I_TFR_CTL_SDM | SUN6I_TFR_CTL_SDC);
-		if (sspi->cur_effective_speed_hz <= 24000000)
-			reg |= SUN6I_TFR_CTL_SDM;
-		else if (sspi->cur_effective_speed_hz >= 80000000)
-			reg |= SUN6I_TFR_CTL_SDC;
+		if (sspi->cfg->has_new_sample_mode) {
+			/*
+			 * New sample mode timing (GBL_CTL MODE_SEL=1):
+			 * - 0 cycle delay   : CLK <  60MHz SDM=1 SDC=0 SDC1=0
+			 * - 0.5 cycle delay : CLK >= 60MHz SDM=0 SDC=0 SDC1=0
+			 */
+			reg &= ~(SUN6I_TFR_CTL_SDM | SUN6I_TFR_CTL_SDC |
+				 SUN6I_TFR_CTL_SDC1);
+			if (sspi->cur_effective_speed_hz < 60000000)
+				reg |= SUN6I_TFR_CTL_SDM;
+		} else {
+			/*
+			 * Configure work mode.
+			 *
+			 * There are three work modes depending on the
+			 * controller clock frequency:
+			 * - normal sample mode           : CLK <= 24MHz SDM=1 SDC=0
+			 * - delay half-cycle sample mode : CLK <= 40MHz SDM=0 SDC=0
+			 * - delay one-cycle sample mode  : CLK >= 80MHz SDM=0 SDC=1
+			 */
+			reg &= ~(SUN6I_TFR_CTL_SDM | SUN6I_TFR_CTL_SDC);
+			if (sspi->cur_effective_speed_hz <= 24000000)
+				reg |= SUN6I_TFR_CTL_SDM;
+			else if (sspi->cur_effective_speed_hz >= 80000000)
+				reg |= SUN6I_TFR_CTL_SDC;
+		}
 
 		sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
 	}
@@ -347,22 +363,54 @@ static void sun6i_spi_setup_tfr_ctl(struct sun6i_spi *sspi,
 	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
 }
 
+static int sun6i_spi_config_rx_dma(struct sun6i_spi *sspi, bool aligned_4byte)
+{
+	struct dma_slave_config rxconf = {
+		.direction = DMA_DEV_TO_MEM,
+		.src_addr = sspi->dma_addr_rx,
+		.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE,
+		.src_maxburst = 8,
+	};
+
+	if (sspi->cfg->has_rx_dma_4byte && aligned_4byte) {
+		rxconf.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+		rxconf.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
+		rxconf.src_maxburst = 16;
+		rxconf.dst_maxburst = 16;
+	}
+
+	return dmaengine_slave_config(sspi->host->dma_rx, &rxconf);
+}
+
 static int sun6i_spi_prepare_dma(struct sun6i_spi *sspi,
 				 struct spi_transfer *tfr)
 {
 	struct dma_async_tx_descriptor *rxdesc, *txdesc;
 	struct spi_controller *host = sspi->host;
+	int ret;
 
 	rxdesc = NULL;
 	if (tfr->rx_buf) {
-		struct dma_slave_config rxconf = {
-			.direction = DMA_DEV_TO_MEM,
-			.src_addr = sspi->dma_addr_rx,
-			.src_addr_width = DMA_SLAVE_BUSWIDTH_1_BYTE,
-			.src_maxburst = 8,
-		};
+		bool aligned = false;
 
-		dmaengine_slave_config(host->dma_rx, &rxconf);
+		if (sspi->cfg->has_rx_dma_4byte && tfr->rx_sg.nents > 0 &&
+		    IS_ALIGNED(tfr->len, 4)) {
+			struct scatterlist *sg;
+			unsigned int i;
+
+			aligned = true;
+			for_each_sg(tfr->rx_sg.sgl, sg, tfr->rx_sg.nents, i) {
+				if (!IS_ALIGNED(sg_dma_address(sg), 4) ||
+				    !IS_ALIGNED(sg_dma_len(sg), 4)) {
+					aligned = false;
+					break;
+				}
+			}
+		}
+
+		ret = sun6i_spi_config_rx_dma(sspi, aligned);
+		if (ret)
+			return ret;
 
 		rxdesc = dmaengine_prep_slave_sg(host->dma_rx,
 						 tfr->rx_sg.sgl,
@@ -384,7 +432,12 @@ static int sun6i_spi_prepare_dma(struct sun6i_spi *sspi,
 			.dst_maxburst = 8,
 		};
 
-		dmaengine_slave_config(host->dma_tx, &txconf);
+		ret = dmaengine_slave_config(host->dma_tx, &txconf);
+		if (ret) {
+			if (rxdesc)
+				dmaengine_terminate_sync(host->dma_rx);
+			return ret;
+		}
 
 		txdesc = dmaengine_prep_slave_sg(host->dma_tx,
 						 tfr->tx_sg.sgl,
@@ -629,6 +682,7 @@ static int sun6i_spi_runtime_resume(struct device *dev)
 {
 	struct spi_controller *host = dev_get_drvdata(dev);
 	struct sun6i_spi *sspi = spi_controller_get_devdata(host);
+	u32 reg;
 	int ret;
 
 	ret = clk_prepare_enable(sspi->hclk);
@@ -649,8 +703,11 @@ static int sun6i_spi_runtime_resume(struct device *dev)
 		goto err2;
 	}
 
-	sun6i_spi_write(sspi, SUN6I_GBL_CTL_REG,
-			SUN6I_GBL_CTL_MASTER | SUN6I_GBL_CTL_TP);
+	reg = SUN6I_GBL_CTL_MASTER | SUN6I_GBL_CTL_TP;
+	if (sspi->cfg->has_new_sample_mode)
+		reg |= SUN6I_GBL_CTL_MODE_SEL;
+
+	sun6i_spi_write(sspi, SUN6I_GBL_CTL_REG, reg);
 	sspi->cur_speed_hz = 0;
 	sspi->cur_effective_speed_hz = 0;
 
@@ -844,6 +901,13 @@ static const struct sun6i_spi_cfg sun8i_h3_spi_cfg = {
 	.has_clk_ctl	= true,
 };
 
+static const struct sun6i_spi_cfg sun8i_t153_spi_cfg = {
+	.fifo_depth		= SUN6I_FIFO_DEPTH,
+	.mode_bits		= SPI_RX_DUAL | SPI_TX_DUAL | SPI_RX_QUAD | SPI_TX_QUAD,
+	.has_new_sample_mode	= true,
+	.has_rx_dma_4byte	= true,
+};
+
 static const struct sun6i_spi_cfg sun50i_r329_spi_cfg = {
 	.fifo_depth	= SUN8I_FIFO_DEPTH,
 	.mode_bits	= SPI_RX_DUAL | SPI_TX_DUAL | SPI_RX_QUAD | SPI_TX_QUAD,
@@ -852,6 +916,7 @@ static const struct sun6i_spi_cfg sun50i_r329_spi_cfg = {
 static const struct of_device_id sun6i_spi_match[] = {
 	{ .compatible = "allwinner,sun6i-a31-spi", .data = &sun6i_a31_spi_cfg },
 	{ .compatible = "allwinner,sun8i-h3-spi",  .data = &sun8i_h3_spi_cfg },
+	{ .compatible = "allwinner,sun8i-t153-spi", .data = &sun8i_t153_spi_cfg },
 	{ .compatible = "allwinner,sun50i-r329-spi", .data = &sun50i_r329_spi_cfg },
 	/*
 	 * A523's SPI controller has a combined RX buffer + FIFO counter
