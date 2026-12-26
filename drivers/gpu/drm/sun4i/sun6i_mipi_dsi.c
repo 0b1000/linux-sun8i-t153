@@ -11,6 +11,8 @@
 #include <linux/crc-ccitt.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/of_graph.h>
+#include <linux/of_platform.h>
 #include <linux/phy/phy-mipi-dphy.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -29,6 +31,7 @@
 #include "sun4i_crtc.h"
 #include "sun4i_tcon.h"
 #include "sun6i_mipi_dsi.h"
+#include "sun8i_tcon_top.h"
 
 #include <video/mipi_display.h>
 
@@ -713,6 +716,43 @@ static int sun6i_dsi_start(struct sun6i_dsi *dsi,
 	return 0;
 }
 
+static void sun6i_dsi_set_tcon_top_clk_src(struct sun6i_dsi *dsi,
+					   bool use_displl)
+{
+	struct device_node *tcon_node, *top_node;
+	struct platform_device *pdev;
+	int ret;
+
+	if (!IS_REACHABLE(CONFIG_DRM_SUN8I_TCON_TOP) || !dsi->top_clk_on)
+		return;
+
+	tcon_node = of_graph_get_remote_node(dsi->dev->of_node, 0, -1);
+	if (!tcon_node)
+		return;
+
+	top_node = of_graph_get_remote_node(tcon_node, 0, -1);
+	of_node_put(tcon_node);
+	if (!top_node)
+		return;
+
+	if (!of_match_node(sun8i_tcon_top_of_table, top_node)) {
+		of_node_put(top_node);
+		return;
+	}
+
+	pdev = of_find_device_by_node(top_node);
+	of_node_put(top_node);
+	if (!pdev)
+		return;
+
+	ret = sun8i_tcon_top_set_lcd_clk_src(&pdev->dev, use_displl);
+	if (ret)
+		dev_warn(dsi->dev, "failed to update TCON TOP clock source: %d\n",
+			 ret);
+
+	put_device(&pdev->dev);
+}
+
 static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
 {
 	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
@@ -731,6 +771,15 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
 
 	reset_control_deassert(dsi->reset);
 	clk_prepare_enable(dsi->mod_clk);
+	if (dsi->top_clk) {
+		err = clk_prepare_enable(dsi->top_clk);
+		if (err)
+			dev_err(dsi->dev,
+				"failed to enable TCON TOP DSI clock: %d\n",
+				err);
+		else
+			dsi->top_clk_on = true;
+	}
 
 	/*
 	 * Enable the DSI block.
@@ -769,6 +818,12 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
 	phy_configure(dsi->dphy, &opts);
 	phy_power_on(dsi->dphy);
 
+	/*
+	 * Keep TCON TOP pixel clock sourced from CCU until DISPLL clock
+	 * consumers are wired and prepared on DSI panels.
+	 */
+	sun6i_dsi_set_tcon_top_clk_src(dsi, false);
+
 	if (dsi->panel)
 		drm_panel_prepare(dsi->panel);
 
@@ -805,9 +860,15 @@ static void sun6i_dsi_encoder_disable(struct drm_encoder *encoder)
 		drm_panel_unprepare(dsi->panel);
 	}
 
+	sun6i_dsi_set_tcon_top_clk_src(dsi, false);
+
 	phy_power_off(dsi->dphy);
 	phy_exit(dsi->dphy);
 
+	if (dsi->top_clk_on) {
+		clk_disable_unprepare(dsi->top_clk);
+		dsi->top_clk_on = false;
+	}
 	clk_disable_unprepare(dsi->mod_clk);
 	reset_control_assert(dsi->reset);
 	regulator_disable(dsi->regulator);
@@ -1060,7 +1121,14 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
 {
 	struct drm_device *drm = data;
 	struct sun6i_dsi *dsi = dev_get_drvdata(dev);
+	struct clk *top_clk;
 	int ret;
+
+	top_clk = clk_get_optional(dev, "top");
+	if (IS_ERR(top_clk))
+		return dev_err_probe(dev, PTR_ERR(top_clk),
+				     "Couldn't get the TCON TOP DSI clock\n");
+	dsi->top_clk = top_clk;
 
 	drm_encoder_helper_add(&dsi->encoder,
 			       &sun6i_dsi_enc_helper_funcs);
@@ -1068,7 +1136,7 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
 			       DRM_MODE_ENCODER_DSI, NULL);
 	if (ret) {
 		dev_err(dsi->dev, "Couldn't initialise the DSI encoder\n");
-		return ret;
+		goto err_put_top_clk;
 	}
 	dsi->encoder.possible_crtcs = BIT(0);
 
@@ -1091,6 +1159,9 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
 
 err_cleanup_connector:
 	drm_encoder_cleanup(&dsi->encoder);
+err_put_top_clk:
+	clk_put(dsi->top_clk);
+	dsi->top_clk = NULL;
 	return ret;
 }
 
@@ -1100,6 +1171,8 @@ static void sun6i_dsi_unbind(struct device *dev, struct device *master,
 	struct sun6i_dsi *dsi = dev_get_drvdata(dev);
 
 	dsi->drm = NULL;
+	clk_put(dsi->top_clk);
+	dsi->top_clk = NULL;
 }
 
 static const struct component_ops sun6i_dsi_ops = {
@@ -1237,6 +1310,10 @@ static const struct of_device_id sun6i_dsi_of_table[] = {
 	{
 		.compatible	= "allwinner,sun6i-a31-mipi-dsi",
 		.data		= &sun6i_a31_mipi_dsi_variant,
+	},
+	{
+		.compatible	= "allwinner,sun8i-t153-mipi-dsi",
+		.data		= &sun50i_a100_mipi_dsi_variant,
 	},
 	{
 		.compatible	= "allwinner,sun50i-a64-mipi-dsi",

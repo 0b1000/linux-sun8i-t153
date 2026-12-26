@@ -27,6 +27,8 @@ struct sun6i_dsi {
 
 	struct clk		*bus_clk;
 	struct clk		*mod_clk;
+	struct clk		*top_clk;
+	bool			top_clk_on;
 	struct regmap		*regs;
 	struct regulator	*regulator;
 	struct reset_control	*reset;
