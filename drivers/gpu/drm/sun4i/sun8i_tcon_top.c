@@ -19,6 +19,7 @@ struct sun8i_tcon_top_quirks {
 	bool has_tcon_tv0;
 	bool has_tcon_tv1;
 	bool has_dsi;
+	bool has_tcon_clk_src;
 };
 
 static bool sun8i_tcon_top_node_is_tcon_top(struct device_node *node)
@@ -97,6 +98,40 @@ int sun8i_tcon_top_set_hdmi_src(struct device *dev, int tcon)
 	return 0;
 }
 EXPORT_SYMBOL(sun8i_tcon_top_set_hdmi_src);
+
+int sun8i_tcon_top_set_lcd_clk_src(struct device *dev, bool use_displl)
+{
+	struct sun8i_tcon_top *tcon_top = dev_get_drvdata(dev);
+	unsigned long flags;
+	u32 mask, val;
+
+	if (!sun8i_tcon_top_node_is_tcon_top(dev->of_node)) {
+		dev_err(dev, "Device is not TCON TOP!\n");
+		return -EINVAL;
+	}
+
+	if (!tcon_top)
+		return -ENODEV;
+
+	if (!tcon_top->quirks || !tcon_top->quirks->has_tcon_clk_src)
+		return -EOPNOTSUPP;
+
+	mask = TCON_TOP_LCD0_CLK_SRC_DISPLL | TCON_TOP_COMBOPHY0_CLK_SRC_DISPLL;
+
+	spin_lock_irqsave(&tcon_top->reg_lock, flags);
+
+	val = readl(tcon_top->regs + TCON_TOP_TCON_CLK_SRC_REG);
+	if (use_displl)
+		val |= mask;
+	else
+		val &= ~mask;
+	writel(val, tcon_top->regs + TCON_TOP_TCON_CLK_SRC_REG);
+
+	spin_unlock_irqrestore(&tcon_top->reg_lock, flags);
+
+	return 0;
+}
+EXPORT_SYMBOL(sun8i_tcon_top_set_lcd_clk_src);
 
 int sun8i_tcon_top_de_config(struct device *dev, int mixer, int tcon)
 {
@@ -194,14 +229,21 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
 		return -ENOMEM;
 	clk_data->num = CLK_NUM;
 	tcon_top->clk_data = clk_data;
+	tcon_top->quirks = quirks;
 	tcon_top->tcon_map = sun8i_tcon_top_get_tcon_map(dev->of_node);
 
 	spin_lock_init(&tcon_top->reg_lock);
 
-	tcon_top->rst = devm_reset_control_get(dev, NULL);
+	tcon_top->rst = devm_reset_control_get_shared_by_index(dev, 0);
 	if (IS_ERR(tcon_top->rst)) {
 		dev_err(dev, "Couldn't get our reset line\n");
 		return PTR_ERR(tcon_top->rst);
+	}
+
+	tcon_top->reg_rst = devm_reset_control_get_optional_shared(dev, "reg");
+	if (IS_ERR(tcon_top->reg_rst)) {
+		dev_err(dev, "Couldn't get our reg reset line\n");
+		return PTR_ERR(tcon_top->reg_rst);
 	}
 
 	tcon_top->bus = devm_clk_get(dev, "bus");
@@ -215,10 +257,16 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
 	if (IS_ERR(regs))
 		return PTR_ERR(regs);
 
+	ret = reset_control_deassert(tcon_top->reg_rst);
+	if (ret) {
+		dev_err(dev, "Could not deassert reg reset control\n");
+		return ret;
+	}
+
 	ret = reset_control_deassert(tcon_top->rst);
 	if (ret) {
 		dev_err(dev, "Could not deassert ctrl reset control\n");
-		return ret;
+		goto err_assert_reg_reset;
 	}
 
 	ret = clk_prepare_enable(tcon_top->bus);
@@ -229,6 +277,13 @@ static int sun8i_tcon_top_bind(struct device *dev, struct device *master,
 
 	writel(0, regs + TCON_TOP_PORT_SEL_REG);
 	writel(0, regs + TCON_TOP_GATE_SRC_REG);
+	if (quirks->has_tcon_clk_src) {
+		u32 val = readl(regs + TCON_TOP_TCON_CLK_SRC_REG);
+
+		val &= ~(TCON_TOP_LCD0_CLK_SRC_DISPLL |
+			 TCON_TOP_COMBOPHY0_CLK_SRC_DISPLL);
+		writel(val, regs + TCON_TOP_TCON_CLK_SRC_REG);
+	}
 
 	/*
 	 * TCON TOP has two muxes, which select parent clock for each TCON TV
@@ -282,6 +337,8 @@ err_unregister_gates:
 	clk_disable_unprepare(tcon_top->bus);
 err_assert_reset:
 	reset_control_assert(tcon_top->rst);
+err_assert_reg_reset:
+	reset_control_assert(tcon_top->reg_rst);
 
 	return ret;
 }
@@ -300,6 +357,7 @@ static void sun8i_tcon_top_unbind(struct device *dev, struct device *master,
 
 	clk_disable_unprepare(tcon_top->bus);
 	reset_control_assert(tcon_top->rst);
+	reset_control_assert(tcon_top->reg_rst);
 }
 
 static const struct component_ops sun8i_tcon_top_ops = {
@@ -324,7 +382,8 @@ static const struct sun8i_tcon_top_quirks sun8i_r40_tcon_top_quirks = {
 };
 
 static const struct sun8i_tcon_top_quirks sun8i_t153_tcon_top_quirks = {
-	.has_dsi	= true,
+	.has_dsi		= true,
+	.has_tcon_clk_src	= true,
 };
 
 static const struct sun8i_tcon_top_quirks sun20i_d1_tcon_top_quirks = {
