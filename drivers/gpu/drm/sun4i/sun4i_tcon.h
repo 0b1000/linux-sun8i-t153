@@ -99,6 +99,10 @@
 
 #define SUN4I_TCON0_LVDS_IF_REG			0x84
 #define SUN4I_TCON0_LVDS_IF_EN				BIT(31)
+#define SUN4I_TCON0_LVDS_IF_LINK_DUAL			BIT(30)
+#define SUN4I_TCON0_LVDS_IF_MODE_MASK			BIT(27)
+#define SUN4I_TCON0_LVDS_IF_MODE_JEIDA			BIT(27)
+#define SUN4I_TCON0_LVDS_IF_MODE_VESA			0
 #define SUN4I_TCON0_LVDS_IF_BITWIDTH_MASK		BIT(26)
 #define SUN4I_TCON0_LVDS_IF_BITWIDTH_18BITS		(1 << 26)
 #define SUN4I_TCON0_LVDS_IF_BITWIDTH_24BITS		(0 << 26)
@@ -209,6 +213,8 @@
 
 #define SUN6I_TCON0_LVDS_ANA0_EN_MB			BIT(31)
 #define SUN6I_TCON0_LVDS_ANA0_EN_LDO			BIT(30)
+#define SUN8I_T153_TCON0_LVDS_ANA_EN_LVDS		BIT(29)
+#define SUN8I_T153_TCON0_LVDS_ANA_EN_24M		BIT(28)
 #define SUN6I_TCON0_LVDS_ANA0_EN_DRVC			BIT(24)
 #define SUN6I_TCON0_LVDS_ANA0_EN_DRVD(x)		(((x) & 0xf) << 20)
 #define SUN6I_TCON0_LVDS_ANA0_C(x)			(((x) & 3) << 17)
@@ -233,6 +239,7 @@
 
 #define SUN4I_TCON_MAX_CHANNELS		2
 
+struct phy;
 struct sun4i_tcon;
 
 struct sun4i_tcon_quirks {
@@ -275,6 +282,10 @@ struct sun4i_tcon {
 	/* Reset control */
 	struct reset_control		*lcd_rst;
 	struct reset_control		*lvds_rst;
+
+	/* Optional external LVDS combo PHY */
+	struct phy			*lvds_phy;
+	bool				lvds_phy_on;
 
 	/* Platform adjustments */
 	const struct sun4i_tcon_quirks	*quirks;

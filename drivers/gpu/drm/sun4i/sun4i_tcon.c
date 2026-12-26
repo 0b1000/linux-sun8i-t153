@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -170,11 +171,107 @@ static void sun6i_tcon_setup_lvds_phy(struct sun4i_tcon *tcon,
 			  SUN6I_TCON0_LVDS_ANA0_EN_DRVD(val));
 }
 
+static bool sun4i_tcon_lvds_is_dual_link(const struct sun4i_tcon *tcon)
+{
+	struct device_node *port1, *port2;
+	int order;
+
+	port1 = of_graph_get_port_by_id(tcon->dev->of_node, 1);
+	port2 = of_graph_get_port_by_id(tcon->dev->of_node, 2);
+	if (!port1 || !port2) {
+		of_node_put(port1);
+		of_node_put(port2);
+		return false;
+	}
+	order = drm_of_lvds_get_dual_link_pixel_order(port1, port2);
+	of_node_put(port1);
+	of_node_put(port2);
+
+	return order >= 0;
+}
+
+static void sun8i_t153_tcon_setup_lvds_phy(struct sun4i_tcon *tcon,
+					   const struct drm_encoder *encoder)
+{
+	static const unsigned int ana_regs[] = {
+		SUN4I_TCON0_LVDS_ANA0_REG,
+		SUN4I_TCON0_LVDS_ANA1_REG,
+	};
+	bool dual_link = sun4i_tcon_lvds_is_dual_link(tcon);
+	unsigned int i, count;
+	u8 val;
+
+	/* On single-link T153 TCON LCD0, the external combo PHY drives TX. */
+	if (!dual_link && tcon->lvds_phy)
+		return;
+
+	count = dual_link ? ARRAY_SIZE(ana_regs) : 1;
+	val = sun4i_tcon_get_pixel_depth(encoder) == 18 ? 7 : 0xf;
+
+	for (i = 0; i < count; i++)
+		regmap_write(tcon->regs, ana_regs[i],
+			     SUN6I_TCON0_LVDS_ANA0_C(2) |
+			     SUN6I_TCON0_LVDS_ANA0_V(3));
+	udelay(5);
+
+	for (i = 0; i < count; i++)
+		regmap_update_bits(tcon->regs, ana_regs[i],
+				   SUN8I_T153_TCON0_LVDS_ANA_EN_24M |
+				   SUN8I_T153_TCON0_LVDS_ANA_EN_LVDS |
+				   SUN6I_TCON0_LVDS_ANA0_EN_MB,
+				   SUN8I_T153_TCON0_LVDS_ANA_EN_24M |
+				   SUN8I_T153_TCON0_LVDS_ANA_EN_LVDS |
+				   SUN6I_TCON0_LVDS_ANA0_EN_MB);
+	udelay(5);
+
+	for (i = 0; i < count; i++) {
+		regmap_update_bits(tcon->regs, ana_regs[i],
+				   SUN6I_TCON0_LVDS_ANA0_EN_DRVC,
+				   SUN6I_TCON0_LVDS_ANA0_EN_DRVC);
+		regmap_write_bits(tcon->regs, ana_regs[i],
+				  SUN6I_TCON0_LVDS_ANA0_EN_DRVD(0xf),
+				  SUN6I_TCON0_LVDS_ANA0_EN_DRVD(val));
+	}
+}
+
+static void sun4i_tcon_lvds_phy_enable(struct sun4i_tcon *tcon)
+{
+	int ret;
+
+	if (!tcon->lvds_phy || tcon->lvds_phy_on)
+		return;
+
+	ret = phy_init(tcon->lvds_phy);
+	if (ret) {
+		dev_err(tcon->dev, "Couldn't init LVDS PHY: %d\n", ret);
+		return;
+	}
+
+	ret = phy_set_mode(tcon->lvds_phy, PHY_MODE_LVDS);
+	if (ret) {
+		dev_err(tcon->dev, "Couldn't set LVDS PHY mode: %d\n", ret);
+		goto err_exit_phy;
+	}
+
+	ret = phy_power_on(tcon->lvds_phy);
+	if (ret) {
+		dev_err(tcon->dev, "Couldn't power on LVDS PHY: %d\n", ret);
+		goto err_exit_phy;
+	}
+
+	tcon->lvds_phy_on = true;
+	return;
+
+err_exit_phy:
+	phy_exit(tcon->lvds_phy);
+}
+
 static void sun4i_tcon_lvds_set_status(struct sun4i_tcon *tcon,
 				       const struct drm_encoder *encoder,
 				       bool enabled)
 {
 	if (enabled) {
+		sun4i_tcon_lvds_phy_enable(tcon);
 		regmap_update_bits(tcon->regs, SUN4I_TCON0_LVDS_IF_REG,
 				   SUN4I_TCON0_LVDS_IF_EN,
 				   SUN4I_TCON0_LVDS_IF_EN);
@@ -183,6 +280,11 @@ static void sun4i_tcon_lvds_set_status(struct sun4i_tcon *tcon,
 	} else {
 		regmap_update_bits(tcon->regs, SUN4I_TCON0_LVDS_IF_REG,
 				   SUN4I_TCON0_LVDS_IF_EN, 0);
+		if (tcon->lvds_phy_on) {
+			phy_power_off(tcon->lvds_phy);
+			phy_exit(tcon->lvds_phy);
+			tcon->lvds_phy_on = false;
+		}
 	}
 }
 
@@ -426,6 +528,7 @@ static void sun4i_tcon0_mode_set_lvds(struct sun4i_tcon *tcon,
 				      const struct drm_encoder *encoder,
 				      const struct drm_display_mode *mode)
 {
+	struct drm_connector *connector = sun4i_tcon_get_connector(encoder);
 	unsigned int bp;
 	u8 clk_delay;
 	u32 reg, val = 0;
@@ -442,7 +545,7 @@ static void sun4i_tcon0_mode_set_lvds(struct sun4i_tcon *tcon,
 		     SUN4I_TCON0_BASIC0_Y(mode->crtc_vdisplay));
 
 	/* Set dithering if needed */
-	sun4i_tcon0_mode_set_dithering(tcon, sun4i_tcon_get_connector(encoder));
+	sun4i_tcon0_mode_set_dithering(tcon, connector);
 
 	/* Adjust clock delay */
 	clk_delay = sun4i_tcon_get_clk_delay(mode, 0);
@@ -460,7 +563,7 @@ static void sun4i_tcon0_mode_set_lvds(struct sun4i_tcon *tcon,
 
 	/* Set horizontal display timings */
 	regmap_write(tcon->regs, SUN4I_TCON0_BASIC1_REG,
-		     SUN4I_TCON0_BASIC1_H_TOTAL(mode->htotal) |
+		     SUN4I_TCON0_BASIC1_H_TOTAL(mode->crtc_htotal) |
 		     SUN4I_TCON0_BASIC1_H_BACKPORCH(bp));
 
 	/*
@@ -481,6 +584,14 @@ static void sun4i_tcon0_mode_set_lvds(struct sun4i_tcon *tcon,
 		reg |= SUN4I_TCON0_LVDS_IF_BITWIDTH_24BITS;
 	else
 		reg |= SUN4I_TCON0_LVDS_IF_BITWIDTH_18BITS;
+
+	if (connector && connector->display_info.num_bus_formats == 1 &&
+	    connector->display_info.bus_formats[0] ==
+	    MEDIA_BUS_FMT_RGB888_1X7X4_JEIDA)
+		reg |= SUN4I_TCON0_LVDS_IF_MODE_JEIDA;
+
+	if (sun4i_tcon_lvds_is_dual_link(tcon))
+		reg |= SUN4I_TCON0_LVDS_IF_LINK_DUAL;
 
 	regmap_write(tcon->regs, SUN4I_TCON0_LVDS_IF_REG, reg);
 
@@ -1209,6 +1320,11 @@ static int sun4i_tcon_bind(struct device *dev, struct device *master,
 			dev_warn(dev, "LVDS output disabled\n");
 			can_lvds = false;
 		} else {
+			tcon->lvds_phy = devm_phy_optional_get(dev, "lvds");
+			if (IS_ERR(tcon->lvds_phy))
+				return dev_err_probe(dev,
+						     PTR_ERR(tcon->lvds_phy),
+						     "Couldn't get LVDS PHY\n");
 			can_lvds = true;
 		}
 	} else {
@@ -1529,6 +1645,7 @@ static const struct sun4i_tcon_quirks sun8i_t153_lcd_quirks = {
 	.supports_lvds		= true,
 	.dclk_min_div		= 1,
 	.set_mux		= sun8i_r40_tcon_tv_set_mux,
+	.setup_lvds_phy		= sun8i_t153_tcon_setup_lvds_phy,
 };
 
 static const struct sun4i_tcon_quirks sun8i_v3s_quirks = {
