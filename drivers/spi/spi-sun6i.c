@@ -11,6 +11,7 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -19,9 +20,11 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
+#include <linux/scatterlist.h>
 #include <linux/dmaengine.h>
 
 #include <linux/spi/spi.h>
+#include <linux/spi/spi-mem.h>
 
 #define SUN6I_AUTOSUSPEND_TIMEOUT	2000
 
@@ -98,6 +101,7 @@ struct sun6i_spi_cfg {
 	bool			has_clk_ctl;
 	bool			has_new_sample_mode;
 	bool			has_rx_dma_4byte;
+	bool			has_mem_ops;
 	u32			mode_bits;
 };
 
@@ -637,6 +641,300 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
 	return ret;
 }
 
+static int sun6i_spi_wait_tc(struct sun6i_spi *sspi, u64 xfer_us)
+{
+	u32 reg;
+
+	if (xfer_us <= 250)
+		return readl_poll_timeout_atomic(sspi->base_addr + SUN6I_INT_STA_REG,
+						 reg, reg & SUN6I_INT_CTL_TC,
+						 1, max_t(u32, 1000, xfer_us * 4));
+
+	return readl_poll_timeout(sspi->base_addr + SUN6I_INT_STA_REG,
+				  reg, reg & SUN6I_INT_CTL_TC,
+				  10, max_t(u32, 10000,
+					    min_t(u64, xfer_us * 4,
+						  60 * USEC_PER_SEC)));
+}
+
+static bool sun6i_spi_mem_supports_op(struct spi_mem *mem,
+				      const struct spi_mem_op *op)
+{
+	struct sun6i_spi *sspi = spi_controller_get_devdata(mem->spi->controller);
+	size_t hdr_len = op->cmd.nbytes + op->addr.nbytes + op->dummy.nbytes;
+
+	if (!spi_mem_default_supports_op(mem, op))
+		return false;
+
+	if (op->addr.nbytes > sizeof(op->addr.val))
+		return false;
+
+	/*
+	 * The single-burst hardware path sends cmd, addr and dummy over 1 line
+	 * (BCC.STC) before switching to the optional dual/quad data phase.
+	 */
+	if ((op->cmd.nbytes && op->cmd.buswidth > 1) ||
+	    (op->addr.nbytes && op->addr.buswidth > 1) ||
+	    (op->dummy.nbytes && op->dummy.buswidth > 1))
+		return false;
+
+	if (hdr_len > sspi->cfg->fifo_depth)
+		return false;
+
+	if (hdr_len + op->data.nbytes > SUN6I_MAX_XFER_SIZE)
+		return false;
+
+	return true;
+}
+
+static int sun6i_spi_mem_adjust_op_size(struct spi_mem *mem,
+					struct spi_mem_op *op)
+{
+	size_t hdr_len = op->cmd.nbytes + op->addr.nbytes + op->dummy.nbytes;
+	size_t max_data;
+
+	if (hdr_len >= SUN6I_MAX_XFER_SIZE)
+		return -EINVAL;
+
+	max_data = SUN6I_MAX_XFER_SIZE - hdr_len;
+	if (max_data >= 4)
+		max_data = ALIGN_DOWN(max_data, 4);
+
+	if (op->data.nbytes > max_data)
+		op->data.nbytes = max_data;
+
+	return 0;
+}
+
+static int sun6i_spi_mem_exec_op(struct spi_mem *mem,
+				 const struct spi_mem_op *op)
+{
+	struct spi_controller *host = mem->spi->controller;
+	struct sun6i_spi *sspi = spi_controller_get_devdata(host);
+	struct spi_device *spi = mem->spi;
+	u32 hdr_len = op->cmd.nbytes + op->addr.nbytes + op->dummy.nbytes;
+	u32 tx_len = hdr_len;
+	u32 rx_len = 0;
+	u32 speed_hz = op->max_freq ? min(op->max_freq, spi->max_speed_hz) :
+				      spi->max_speed_hz;
+	u32 eff_speed;
+	u64 xfer_bits, xfer_us, tail_us;
+	bool use_dma = false;
+	dma_addr_t dma_addr = 0;
+	unsigned int i;
+	u32 reg, bcc;
+	u8 *rx_buf = NULL;
+	int ret;
+
+	if (op->data.dir == SPI_MEM_DATA_OUT) {
+		tx_len += op->data.nbytes;
+		if (op->data.buswidth > 1 || tx_len > sspi->cfg->fifo_depth)
+			return -EOPNOTSUPP;
+	} else if (op->data.dir == SPI_MEM_DATA_IN) {
+		rx_len = op->data.nbytes;
+		rx_buf = op->data.buf.in;
+	}
+
+	sun6i_spi_write(sspi, SUN6I_INT_STA_REG, ~0);
+	sun6i_spi_write(sspi, SUN6I_INT_CTL_REG, 0);
+
+	ret = sun6i_spi_reset_fifo(sspi);
+	if (ret) {
+		dev_warn(&host->dev, "timeout waiting for FIFO reset\n");
+		return ret;
+	}
+
+	/* Program TFR_CTL (including CS_MANUAL) and speed before asserting CS */
+	sun6i_spi_setup_tfr_ctl(sspi, spi, true);
+
+	ret = sun6i_spi_set_speed(sspi, speed_hz, &eff_speed);
+	if (ret)
+		return ret;
+
+	xfer_bits = (u64)hdr_len * 8;
+	if (op->data.dir != SPI_MEM_NO_DATA && op->data.nbytes)
+		xfer_bits += DIV_ROUND_UP_ULL((u64)op->data.nbytes * 8,
+					      max_t(unsigned int,
+						    op->data.buswidth, 1));
+	xfer_us = DIV_ROUND_UP_ULL(xfer_bits * USEC_PER_SEC, eff_speed);
+	tail_us = DIV_ROUND_UP_ULL(16ULL * USEC_PER_SEC, eff_speed);
+
+	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);
+	reg |= SUN6I_GBL_CTL_BUS_ENABLE;
+	sun6i_spi_write(sspi, SUN6I_GBL_CTL_REG, reg);
+
+	/*
+	 * Assert CS (note: sun6i_spi_set_cs() drives CS_LEVEL directly without
+	 * inverting for active-low devices).
+	 */
+	sun6i_spi_set_cs(spi, !!(spi->mode & SPI_CS_HIGH));
+
+	if (rx_len > sspi->cfg->fifo_depth && host->dma_rx &&
+	    sspi->dma_addr_rx && virt_addr_valid(rx_buf) &&
+	    !is_vmalloc_addr(rx_buf) &&
+	    rx_len <= dma_get_max_seg_size(host->dma_rx->device->dev))
+		use_dma = true;
+
+	if (use_dma) {
+		struct dma_async_tx_descriptor *rxdesc;
+		u32 trig_level = sspi->cfg->fifo_depth / 2;
+
+		dma_addr = dma_map_single(host->dma_rx->device->dev,
+					  rx_buf, rx_len, DMA_FROM_DEVICE);
+		if (dma_mapping_error(host->dma_rx->device->dev, dma_addr)) {
+			use_dma = false;
+		} else if (sun6i_spi_config_rx_dma(sspi,
+						   IS_ALIGNED(rx_len, 4) &&
+						   IS_ALIGNED(dma_addr, 4))) {
+			dma_unmap_single(host->dma_rx->device->dev,
+					 dma_addr, rx_len, DMA_FROM_DEVICE);
+			use_dma = false;
+		} else {
+			rxdesc = dmaengine_prep_slave_single(host->dma_rx,
+							     dma_addr, rx_len,
+							     DMA_DEV_TO_MEM,
+							     DMA_PREP_INTERRUPT |
+							     DMA_CTRL_ACK);
+			if (!rxdesc) {
+				dma_unmap_single(host->dma_rx->device->dev,
+						 dma_addr, rx_len,
+						 DMA_FROM_DEVICE);
+				use_dma = false;
+			} else {
+				reinit_completion(&sspi->dma_rx_done);
+				rxdesc->callback = sun6i_spi_dma_rx_cb;
+				rxdesc->callback_param = sspi;
+				dmaengine_submit(rxdesc);
+				dma_async_issue_pending(host->dma_rx);
+
+				reg = SUN6I_FIFO_CTL_RF_DRQ_EN |
+				      (trig_level << SUN6I_FIFO_CTL_RF_RDY_TRIG_LEVEL_BITS) |
+				      (trig_level << SUN6I_FIFO_CTL_TF_ERQ_TRIG_LEVEL_BITS);
+				sun6i_spi_write(sspi, SUN6I_FIFO_CTL_REG, reg);
+			}
+		}
+	}
+
+	if (!use_dma) {
+		u32 trig_level = sspi->cfg->fifo_depth / 4 * 3;
+
+		reg = (trig_level << SUN6I_FIFO_CTL_RF_RDY_TRIG_LEVEL_BITS) |
+		      (trig_level << SUN6I_FIFO_CTL_TF_ERQ_TRIG_LEVEL_BITS);
+		sun6i_spi_write(sspi, SUN6I_FIFO_CTL_REG, reg);
+	}
+
+	bcc = FIELD_PREP(SUN6I_BURST_CTL_CNT_STC_MASK, tx_len);
+	if (op->data.dir == SPI_MEM_DATA_IN) {
+		if (op->data.buswidth == 4)
+			bcc |= SUN6I_BURST_CTL_CNT_QUAD_EN;
+		else if (op->data.buswidth == 2)
+			bcc |= SUN6I_BURST_CTL_CNT_DRM;
+	}
+
+	sun6i_spi_write(sspi, SUN6I_BURST_CTL_CNT_REG, bcc);
+	sun6i_spi_write(sspi, SUN6I_BURST_CNT_REG, tx_len + rx_len);
+	sun6i_spi_write(sspi, SUN6I_XMIT_CNT_REG, tx_len);
+
+	for (i = 0; i < op->cmd.nbytes; i++)
+		writeb(op->cmd.opcode >> (8 * (op->cmd.nbytes - i - 1)),
+		       sspi->base_addr + SUN6I_TXDATA_REG);
+	for (i = 0; i < op->addr.nbytes; i++)
+		writeb(op->addr.val >> (8 * (op->addr.nbytes - i - 1)),
+		       sspi->base_addr + SUN6I_TXDATA_REG);
+	for (i = 0; i < op->dummy.nbytes; i++)
+		writeb(0xff, sspi->base_addr + SUN6I_TXDATA_REG);
+	if (op->data.dir == SPI_MEM_DATA_OUT && op->data.nbytes)
+		writesb(sspi->base_addr + SUN6I_TXDATA_REG,
+			op->data.buf.out, op->data.nbytes);
+
+	reg = sun6i_spi_read(sspi, SUN6I_TFR_CTL_REG);
+	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg | SUN6I_TFR_CTL_XCH);
+
+	if (use_dma) {
+		unsigned long timeout_ms = max_t(unsigned long, 200UL,
+						 DIV_ROUND_UP_ULL(xfer_us, 1000) * 2 + 200);
+		unsigned long left;
+
+		left = wait_for_completion_timeout(&sspi->dma_rx_done,
+						   msecs_to_jiffies(timeout_ms));
+		if (!left) {
+			dev_warn(&host->dev, "spi-mem RX DMA timeout\n");
+			dmaengine_terminate_sync(host->dma_rx);
+			dma_unmap_single(host->dma_rx->device->dev,
+					 dma_addr, rx_len, DMA_FROM_DEVICE);
+			ret = -ETIMEDOUT;
+			goto out_clear;
+		}
+
+		dma_unmap_single(host->dma_rx->device->dev,
+				 dma_addr, rx_len, DMA_FROM_DEVICE);
+
+		ret = sun6i_spi_wait_tc(sspi, tail_us);
+		if (!ret && sun6i_spi_get_rx_fifo_count(sspi)) {
+			dev_warn(&host->dev, "spi-mem RX FIFO not empty after DMA\n");
+			ret = -EIO;
+		}
+	} else {
+		/*
+		 * Small PIO ops fit entirely in FIFO; poll TC to avoid IRQ
+		 * overhead. For rare unmapped/vmalloc RX buffers > fifo_depth,
+		 * drain the FIFO as bytes arrive.
+		 */
+		if (rx_len > sspi->cfg->fifo_depth) {
+			unsigned long timeout_ms = max_t(unsigned long, 200UL,
+							 DIV_ROUND_UP_ULL(xfer_us, 1000) * 2 + 200);
+			unsigned long deadline = jiffies + msecs_to_jiffies(timeout_ms);
+			u32 rem = rx_len;
+			u8 *pos = rx_buf;
+
+			while (rem) {
+				u32 cnt = sun6i_spi_get_rx_fifo_count(sspi);
+
+				if (cnt) {
+					cnt = min(cnt, rem);
+					readsb(sspi->base_addr + SUN6I_RXDATA_REG,
+					       pos, cnt);
+					pos += cnt;
+					rem -= cnt;
+				} else if (time_after(jiffies, deadline)) {
+					ret = -ETIMEDOUT;
+					goto out_clear;
+				} else {
+					cpu_relax();
+				}
+			}
+
+			ret = sun6i_spi_wait_tc(sspi, tail_us);
+		} else {
+			ret = sun6i_spi_wait_tc(sspi, xfer_us);
+		}
+
+		if (!ret && rx_len && rx_len <= sspi->cfg->fifo_depth) {
+			u32 cnt = sun6i_spi_get_rx_fifo_count(sspi);
+
+			if (cnt < rx_len) {
+				ret = -EIO;
+			} else {
+				readsb(sspi->base_addr + SUN6I_RXDATA_REG,
+				       rx_buf, rx_len);
+			}
+		}
+	}
+
+out_clear:
+	sun6i_spi_write(sspi, SUN6I_INT_CTL_REG, 0);
+	sun6i_spi_write(sspi, SUN6I_INT_STA_REG, ~0);
+	sun6i_spi_set_cs(spi, !(spi->mode & SPI_CS_HIGH));
+
+	return ret;
+}
+
+static const struct spi_controller_mem_ops sun6i_spi_mem_ops = {
+	.supports_op = sun6i_spi_mem_supports_op,
+	.adjust_op_size = sun6i_spi_mem_adjust_op_size,
+	.exec_op = sun6i_spi_mem_exec_op,
+};
+
 static irqreturn_t sun6i_spi_handler(int irq, void *dev_id)
 {
 	struct sun6i_spi *sspi = dev_id;
@@ -851,6 +1149,9 @@ static int sun6i_spi_probe(struct platform_device *pdev)
 		goto err_free_dma_rx;
 	}
 
+	if (sspi->cfg->has_mem_ops)
+		host->mem_ops = &sun6i_spi_mem_ops;
+
 	pm_runtime_set_autosuspend_delay(&pdev->dev, SUN6I_AUTOSUSPEND_TIMEOUT);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_set_active(&pdev->dev);
@@ -906,6 +1207,7 @@ static const struct sun6i_spi_cfg sun8i_t153_spi_cfg = {
 	.mode_bits		= SPI_RX_DUAL | SPI_TX_DUAL | SPI_RX_QUAD | SPI_TX_QUAD,
 	.has_new_sample_mode	= true,
 	.has_rx_dma_4byte	= true,
+	.has_mem_ops		= true,
 };
 
 static const struct sun6i_spi_cfg sun50i_r329_spi_cfg = {
