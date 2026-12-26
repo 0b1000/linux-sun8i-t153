@@ -32,6 +32,20 @@ config PHY_SUN6I_MIPI_DPHY
 	  MIPI-DSI support. If M is selected, the module will be
 	  called sun6i_mipi_dphy.
 
+config PHY_SUN8I_T153_DSI_COMBOPHY
+	tristate "Allwinner T153 MIPI DSI / LVDS Combo PHY Support"
+	depends on ARCH_SUNXI || COMPILE_TEST
+	depends on HAS_IOMEM && COMMON_CLK && OF
+	depends on RESET_CONTROLLER
+	select GENERIC_PHY
+	select GENERIC_PHY_MIPI_DPHY
+	select REGMAP_MMIO
+	help
+	  Choose this option to support the Allwinner T153 MIPI DSI and
+	  LVDS combo PHY transceiver and its integrated DISPLL clock
+	  generator. If M is selected, the module will be called
+	  phy-sun8i-t153-dsi-combophy.
+
 config PHY_SUN9I_USB
 	tristate "Allwinner sun9i SoC USB PHY driver"
 	depends on ARCH_SUNXI || COMPILE_TEST
