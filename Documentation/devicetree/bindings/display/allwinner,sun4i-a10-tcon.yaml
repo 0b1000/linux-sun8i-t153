@@ -81,6 +81,13 @@ properties:
   dmas:
     maxItems: 1
 
+  phys:
+    maxItems: 1
+    description: Optional external LVDS combo PHY phandle.
+
+  phy-names:
+    const: lvds
+
   resets:
     anyOf:
       - items:
@@ -289,6 +296,18 @@ allOf:
       required:
         - "#clock-cells"
         - clock-output-names
+
+  - if:
+      not:
+        properties:
+          compatible:
+            contains:
+              const: allwinner,sun8i-t153-tcon-lcd
+
+    then:
+      properties:
+        phys: false
+        phy-names: false
 
   - if:
       properties:
