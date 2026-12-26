@@ -271,6 +271,9 @@ dtb-$(CONFIG_MACH_SUN8I) += \
 	sun8i-t113s-netcube-nagami-keypad-carrier.dtb \
 	sun8i-t153-atk-dlt153s-nand.dtb \
 	sun8i-t153-atk-dlt153s-nand-esp-hosted-spi.dtb \
+	sun8i-t153-atk-dlt153s-nand-lvds.dtb \
+	sun8i-t153-atk-dlt153s-nand-rgb-10p1-800p.dtb \
+	sun8i-t153-atk-dlt153s-nand-rgb-4p3-480p.dtb \
 	sun8i-t153-atk-dlt153s-nand-rgb-7-600p.dtb \
 	sun8i-t3-cqa3t-bv3.dtb \
 	sun8i-v3-sl631-imx179.dtb \
@@ -285,6 +288,12 @@ sun8i-h3-orangepi-zero-plus2-interface-board-dtbs += \
 	sun8i-h3-orangepi-zero-plus2.dtb sun8i-orangepi-zero-interface-board.dtbo
 sun8i-t153-atk-dlt153s-nand-esp-hosted-spi-dtbs += \
 	sun8i-t153-atk-dlt153s-nand.dtb sun8i-t153-atk-dlt153s-nand-esp-hosted-spi.dtbo
+sun8i-t153-atk-dlt153s-nand-lvds-dtbs += \
+	sun8i-t153-atk-dlt153s-nand.dtb sun8i-t153-atk-dlt153s-nand-lvds.dtbo
+sun8i-t153-atk-dlt153s-nand-rgb-10p1-800p-dtbs += \
+	sun8i-t153-atk-dlt153s-nand.dtb sun8i-t153-atk-dlt153s-nand-rgb-10p1-800p.dtbo
+sun8i-t153-atk-dlt153s-nand-rgb-4p3-480p-dtbs += \
+	sun8i-t153-atk-dlt153s-nand.dtb sun8i-t153-atk-dlt153s-nand-rgb-4p3-480p.dtbo
 sun8i-t153-atk-dlt153s-nand-rgb-7-600p-dtbs += \
 	sun8i-t153-atk-dlt153s-nand.dtb sun8i-t153-atk-dlt153s-nand-rgb-7-600p.dtbo
 dtb-$(CONFIG_MACH_SUN9I) += \
