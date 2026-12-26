@@ -1279,7 +1279,7 @@ static SUNXI_CCU_M_WITH_MUX_GATE(tcon_lcd0_clk, "tcon-lcd0",
 			0, 5,  /* M */
 			24, 3,  /* mux */
 			BIT(31),	/* gate */
-			0);
+			CLK_SET_RATE_PARENT);
 
 static SUNXI_CCU_GATE(tcon_lcd0_ahb_bus_clk, "tcon-lcd0-ahb-bus",
 			"osc24M",
